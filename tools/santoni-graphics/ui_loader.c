@@ -1,9 +1,15 @@
-/* Separate, explicitly selected backboardd loader. The Mesa/EAGL library has
- * no constructor. Its content-addressed path is supplied by the audited build;
- * kernel renderer admission independently checks the task/executable identity. */
+/* Separate, explicitly selected backboardd & SpringBoard loader.
+ * - In backboardd: loads content-addressed libsantoni-eagl.dylib and invokes
+ *   sgfx_eagl_install() (kernel renderer admission checks executable identity).
+ * - In SpringBoard (ported from nonrootus/ios-sweet_k6a sweet-renderer-loader.c):
+ *   forces -[CIContext initWithOptions:] to set software_renderer=YES so
+ *   CoreImage stays on the CPU instead of crashing on NULL Apple OpenGL ES. */
 #include "ui_loader_config.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <objc/runtime.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -19,9 +25,33 @@ static void *framework_handle,*library_handle;
 /* Keep the exact path as a string literal so Darwin emits the readonly
  * __cstring declaration required by the loader/image binding audit. */
 static const char *const library_path=SANTONI_UI_LIBRARY_PATH;
-/* The final result is only emitted after the installer returns. Flush each
- * entry marker before calls that may block, so a missing final line never
- * becomes evidence that dyld did not enter the loader. */
+static IMP ugg_ci_original_init;
+
+static id ugg_ci_init_with_options(id self,SEL cmd,CFDictionaryRef options)
+{
+    CFMutableDictionaryRef forced=options?
+        CFDictionaryCreateMutableCopy(NULL,0,options):
+        CFDictionaryCreateMutable(NULL,0,&kCFTypeDictionaryKeyCallBacks,&kCFTypeDictionaryValueCallBacks);
+    if(forced)CFDictionarySetValue(forced,CFSTR("software_renderer"),kCFBooleanTrue);
+    id context=((id (*)(id,SEL,CFDictionaryRef))ugg_ci_original_init)(self,cmd,forced?forced:options);
+    if(forced)CFRelease(forced);
+    return context;
+}
+static void ugg_ci_on_cpu(void)
+{
+    if(ugg_ci_original_init)return;
+    Class cls=objc_getClass("CIContext");
+    Method method=cls?class_getInstanceMethod(cls,sel_registerName("initWithOptions:")):NULL;
+    if(!method)return;
+    ugg_ci_original_init=method_setImplementation(method,(IMP)ugg_ci_init_with_options);
+    fputs("UGG CI: CoreImage contexts of SpringBoard forced to CPU renderer\n",stderr);
+    (void)fflush(stderr);
+}
+static void ugg_ci_image_loaded(const struct mach_header *header)
+{
+    (void)header;
+    ugg_ci_on_cpu();
+}
 static void loader_progress(unsigned stage)
 {
     fprintf(stderr,"SANTONI GPU: EAGL loader enter stage=%u\n",stage);
@@ -74,6 +104,12 @@ __attribute__((constructor)) static void loader_initialize(void)
     int saved_errno=errno;
     (void)write(STDERR_FILENO,entry,sizeof(entry)-1);
     errno=saved_errno;
+    const char *prog=getprogname();
+    if(prog && strcmp(prog,"SpringBoard")==0) {
+        ugg_ci_on_cpu();
+        objc_addLoadImageFunc(ugg_ci_image_loaded);
+        return;
+    }
     (void)sgfx_ui_loader_start();
 }
 #endif

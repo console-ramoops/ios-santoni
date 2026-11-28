@@ -255,6 +255,109 @@ const char *loader_boot(uintptr_t dtb)
 
 #if !__STDC_HOSTED__
 	/*
+	 * MSM8937/MSM8940 (ugg/santoni) 8-core clock boost:
+	 * 1. Park Cluster 0 (0x0b111050, cpu4..7) on GPLL0 800 MHz (cfg=0x401)
+	 *    immediately so it is never stuck on 19.2 MHz XO (42x slower).
+	 * 2. Bring up Cluster 1 SR2 PLL (0x0b016000) -> L=57 (1094.4 MHz) and
+	 *    Cluster 0 SR2 PLL (0x0b116000) -> L=52 (998.4 MHz) using SBL's
+	 *    existing USER_CTL/CONFIG_CTL from apcs_pll1, polling PLL_STATUS
+	 *    LOCK_DET (bit 16). Only switch each RCG to primary PLL (0x501)
+	 *    after lock succeeds; otherwise stay safely on GPLL0 800 MHz.
+	 */
+	{
+		volatile uint32_t *c1_cmd = (volatile uint32_t *)0x0b011050UL;
+		volatile uint32_t *c1_cfg = (volatile uint32_t *)0x0b011054UL;
+		volatile uint32_t *c0_cmd = (volatile uint32_t *)0x0b111050UL;
+		volatile uint32_t *c0_cfg = (volatile uint32_t *)0x0b111054UL;
+		volatile uint32_t *p1     = (volatile uint32_t *)0x0b016000UL;
+		volatile uint32_t *p0     = (volatile uint32_t *)0x0b116000UL;
+
+		uint32_t c1 = *c1_cfg;
+		uint32_t old_c0 = *c0_cfg;
+		if ((c1 & 0x700u) == 0x400u && old_c0 == 0u) {
+			*c0_cfg = 0x401u;
+			__asm__ volatile("dsb sy" ::: "memory");
+			*c0_cmd = *c0_cmd | 1u;
+			__asm__ volatile("dsb sy" ::: "memory");
+			for (uint32_t t = 0; t < 100000u && (*c0_cmd & 1u); t++)
+				;
+		}
+		con_hex2("C0_CLK", "old=", old_c0, "new=", *c0_cfg);
+
+		/* Only attempt PLL boost when both clusters are safely on GPLL0 (0x401). */
+		if ((*c1_cfg & 0x700u) == 0x400u && (*c0_cfg & 0x700u) == 0x400u) {
+			uint32_t sbl_uctl = p1[4]; /* +0x10 PLL_USER_CTL */
+			uint32_t sbl_cctl = p1[5]; /* +0x14 PLL_CONFIG_CTL */
+			if (sbl_uctl == 0u)
+				sbl_uctl = 0x00100001u; /* LV_MAIN enabled */
+			else
+				sbl_uctl |= 1u;
+			if (sbl_cctl == 0u)
+				sbl_cctl = 0x4c015765u; /* MSM8937/8940 A53 SR2 default */
+
+			volatile uint32_t *plls[2] = { p1, p0 };
+			volatile uint32_t *cmds[2] = { c1_cmd, c0_cmd };
+			volatile uint32_t *cfgs[2] = { c1_cfg, c0_cfg };
+#ifndef UGG_PLL1_L
+#define UGG_PLL1_L 57u /* 1094.4 MHz */
+#endif
+#ifndef UGG_PLL0_L
+#define UGG_PLL0_L 52u /* 998.4 MHz */
+#endif
+			const uint32_t lvals[2]    = { UGG_PLL1_L, UGG_PLL0_L };
+			uint32_t locked[2]         = { 0u, 0u };
+
+			for (int k = 0; k < 2; k++) {
+				volatile uint32_t *pl = plls[k];
+				uint64_t t0, now;
+				pl[0] = 0u; /* MODE: disable */
+				__asm__ volatile("dsb sy" ::: "memory");
+				pl[1] = lvals[k]; /* L_VAL */
+				pl[2] = 0u;       /* M_VAL */
+				pl[3] = 1u;       /* N_VAL */
+				pl[4] = sbl_uctl; /* USER_CTL */
+				pl[5] = sbl_cctl; /* CONFIG_CTL */
+				__asm__ volatile("dsb sy" ::: "memory");
+
+				pl[0] = 2u; /* BYPASSNL */
+				__asm__ volatile("dsb sy" ::: "memory");
+				__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+				do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now)); } while (now - t0 < 200u);
+
+				pl[0] = 6u; /* BYPASSNL | RESET_N */
+				__asm__ volatile("dsb sy" ::: "memory");
+				__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+				do {
+					if (pl[7] & (1u << 16)) { /* +0x1c PLL_STATUS LOCK_DET */
+						locked[k] = 1u;
+						break;
+					}
+					__asm__ volatile("mrs %0, cntpct_el0" : "=r"(now));
+				} while (now - t0 < 20000u); /* ~1 ms timeout */
+
+				if (locked[k]) {
+					pl[0] = 7u; /* OUTCTRL | BYPASSNL | RESET_N */
+					__asm__ volatile("dsb sy" ::: "memory");
+					__asm__ volatile("mrs %0, cntpct_el0" : "=r"(t0));
+					do { __asm__ volatile("mrs %0, cntpct_el0" : "=r"(now)); } while (now - t0 < 200u);
+
+					*cfgs[k] = 0x501u; /* src=5 (APCS PLL), div=1 */
+					__asm__ volatile("dsb sy" ::: "memory");
+					*cmds[k] = *cmds[k] | 1u;
+					__asm__ volatile("dsb sy" ::: "memory");
+					for (uint32_t t = 0; t < 100000u && (*cmds[k] & 1u); t++)
+						;
+				} else {
+					pl[0] = 0u;
+					__asm__ volatile("dsb sy" ::: "memory");
+				}
+			}
+			con_hex2("PLL1", "cfg=", *c1_cfg, "sts=", p1[7]);
+			con_hex2("PLL0", "cfg=", *c0_cfg, "sts=", p0[7]);
+		}
+	}
+
+	/*
 	 * Last chance to touch the APPS watchdog: the copy above can take a
 	 * while and XNU has no Qualcomm watchdog driver yet, so pet it once
 	 * and leave it disabled (LK leaves whatever it inherited untouched).

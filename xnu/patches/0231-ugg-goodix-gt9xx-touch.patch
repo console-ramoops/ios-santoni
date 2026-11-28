@@ -1,0 +1,244 @@
+Subject: [PATCH] ugg: add Goodix GT9xx (0x5d/0x14) touchscreen fallback and PM8937 L6 vote
+
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index dfd5b79..2db182b 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -4401,6 +4401,175 @@ santoni_ft5435_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, in
+ 	return n;
+ }
+ 
++/*
++ * Goodix GT9xx touchscreen fallback (Redmi Note 5A Prime / ugg: I2C3 @ 0x5d,
++ * same GPIO 64 reset / GPIO 65 INT, PM8937 L10 2.85 V + L6 1.8 V).
++ * Only entered when FocalTech 0x38 does not ACK, leaving Santoni untouched.
++ */
++#define GT9XX_ADDR_PRIMARY      0x5du
++#define GT9XX_ADDR_ALT          0x14u
++#define GT9XX_REG_ID            0x8140u
++#define GT9XX_REG_STATUS        0x814eu
++#define GT9XX_REG_POINTS        0x814fu
++#define GT9XX_MAX_POINTS        10
++#define GT9XX_NO_DATA           (-3)
++
++static uint8_t santoni_gt9xx_addr;
++
++static bool
++santoni_gt9xx_read(vm_offset_t tlmm, uint8_t addr7, uint16_t reg,
++    uint8_t *buf, size_t len)
++{
++	santoni_i2c_diag.reg = (uint8_t)(reg & 0xffu);
++	santoni_i2c_diag.byte = 0;
++	santoni_i2c_diag.error = "none";
++	santoni_i2c_diag.stage = "start";
++	if (!buf || len == 0) {
++		santoni_i2c_diag.error = "invalid buffer/length";
++		return false;
++	}
++	if (!santoni_i2c_start(tlmm)) goto failed;
++	santoni_i2c_diag.stage = "write-address";
++	if (!santoni_i2c_write(tlmm, (uint8_t)(addr7 << 1))) goto failed;
++	santoni_i2c_diag.stage = "reg-hi";
++	if (!santoni_i2c_write(tlmm, (uint8_t)(reg >> 8))) goto failed;
++	santoni_i2c_diag.stage = "reg-lo";
++	if (!santoni_i2c_write(tlmm, (uint8_t)(reg & 0xffu))) goto failed;
++	santoni_i2c_diag.stage = "repeated-start";
++	if (!santoni_i2c_start(tlmm)) goto failed;
++	santoni_i2c_diag.stage = "read-address";
++	if (!santoni_i2c_write(tlmm, (uint8_t)((addr7 << 1) | 1u))) goto failed;
++	santoni_i2c_diag.stage = "data";
++	for (size_t i = 0; i < len; i++) {
++		santoni_i2c_diag.byte = i;
++		if (!santoni_i2c_read(tlmm, &buf[i], i + 1 < len)) goto failed;
++	}
++	santoni_i2c_diag.stage = "stop";
++	if (!santoni_i2c_stop(tlmm)) return false;
++	santoni_i2c_diag.stage = "done";
++	return true;
++failed:
++	{
++		const char *error = santoni_i2c_diag.error;
++		(void)santoni_i2c_stop(tlmm);
++		santoni_i2c_diag.error = error;
++		return false;
++	}
++}
++
++static bool
++santoni_gt9xx_write(vm_offset_t tlmm, uint8_t addr7, uint16_t reg, uint8_t val)
++{
++	santoni_i2c_diag.reg = (uint8_t)(reg & 0xffu);
++	santoni_i2c_diag.byte = 0;
++	santoni_i2c_diag.error = "none";
++	santoni_i2c_diag.stage = "start";
++	if (!santoni_i2c_start(tlmm)) goto failed;
++	santoni_i2c_diag.stage = "write-address";
++	if (!santoni_i2c_write(tlmm, (uint8_t)(addr7 << 1))) goto failed;
++	santoni_i2c_diag.stage = "reg-hi";
++	if (!santoni_i2c_write(tlmm, (uint8_t)(reg >> 8))) goto failed;
++	santoni_i2c_diag.stage = "reg-lo";
++	if (!santoni_i2c_write(tlmm, (uint8_t)(reg & 0xffu))) goto failed;
++	santoni_i2c_diag.stage = "data";
++	if (!santoni_i2c_write(tlmm, val)) goto failed;
++	santoni_i2c_diag.stage = "stop";
++	if (!santoni_i2c_stop(tlmm)) return false;
++	santoni_i2c_diag.stage = "done";
++	return true;
++failed:
++	{
++		const char *error = santoni_i2c_diag.error;
++		(void)santoni_i2c_stop(tlmm);
++		santoni_i2c_diag.error = error;
++		return false;
++	}
++}
++
++static bool
++santoni_gt9xx_probe_addr(vm_offset_t tlmm, uint8_t addr7)
++{
++	uint8_t id[4] = {0};
++	if (!santoni_gt9xx_read(tlmm, addr7, GT9XX_REG_ID, id, sizeof(id)))
++		return false;
++	/* Valid GT9xx Product IDs start with ASCII digit '9' (e.g. 917D, 9157, 911). */
++	if (id[0] < '0' || id[0] > '9' || id[1] < '0' || id[1] > '9')
++		return false;
++	santoni_gt9xx_addr = addr7;
++	(void)santoni_gt9xx_write(tlmm, addr7, GT9XX_REG_STATUS, 0);
++	printf("SANTONI TOUCH: Goodix GT9xx addr=%#x id=%c%c%c%c\n",
++	    (unsigned)addr7,
++	    (id[0] >= 0x20 && id[0] < 0x7f) ? (char)id[0] : '?',
++	    (id[1] >= 0x20 && id[1] < 0x7f) ? (char)id[1] : '?',
++	    (id[2] >= 0x20 && id[2] < 0x7f) ? (char)id[2] : '?',
++	    (id[3] >= 0x20 && id[3] < 0x7f) ? (char)id[3] : '?');
++	return true;
++}
++
++static bool
++santoni_gt9xx_identify(vm_offset_t tlmm, bool rpm_on)
++{
++	if (santoni_gt9xx_probe_addr(tlmm, GT9XX_ADDR_PRIMARY) ||
++	    santoni_gt9xx_probe_addr(tlmm, GT9XX_ADDR_ALT))
++		return true;
++
++	/* ugg powers touch IOVCC from PM8937 L6 (1.8 V) and Goodix latches 0x5d
++	 * when INT (GPIO 65) is held LOW across RST (GPIO 64) rising edge. */
++	if (rpm_on) {
++		bool l6 = santoni_rpm_ldo(6, 1800000);
++		printf("SANTONI RPM: Goodix IOVCC L6 %s\n", l6 ? "ok" : "FAILED");
++	}
++	tlmm_gpio_out_cfg(tlmm, PIN_TOUCH_RST, 0, TLMM_OE | TLMM_DRV_8MA);
++	tlmm_gpio_out_cfg(tlmm, PIN_TOUCH_INT, 0, TLMM_OE | TLMM_DRV_8MA);
++	delay(20 * 1000);
++	tlmm_gpio_out_cfg(tlmm, PIN_TOUCH_RST, 1, TLMM_OE | TLMM_DRV_8MA);
++	delay(10 * 1000);
++	tlmm_gpio_in_cfg(tlmm, PIN_TOUCH_INT, TLMM_DRV_8MA);
++	delay(60 * 1000);
++
++	return santoni_gt9xx_probe_addr(tlmm, GT9XX_ADDR_PRIMARY) ||
++	    santoni_gt9xx_probe_addr(tlmm, GT9XX_ADDR_ALT);
++}
++
++static int
++santoni_gt9xx_read_points(vm_offset_t tlmm, struct santoni_touch_point *pts, int max_pts)
++{
++	uint8_t status = 0;
++	uint8_t buf[GT9XX_MAX_POINTS * 8];
++	if (!pts || max_pts < 0 || !santoni_gt9xx_addr) return -2;
++	if (!santoni_gt9xx_read(tlmm, santoni_gt9xx_addr, GT9XX_REG_STATUS, &status, 1))
++		return -1;
++	if ((status & 0x80u) == 0)
++		return GT9XX_NO_DATA;
++	int count = (int)(status & 0x0fu);
++	if (count > GT9XX_MAX_POINTS) {
++		(void)santoni_gt9xx_write(tlmm, santoni_gt9xx_addr, GT9XX_REG_STATUS, 0);
++		return -2;
++	}
++	int n = 0;
++	if (count > 0) {
++		if (!santoni_gt9xx_read(tlmm, santoni_gt9xx_addr, GT9XX_REG_POINTS,
++		    buf, (size_t)count * 8u)) {
++			(void)santoni_gt9xx_write(tlmm, santoni_gt9xx_addr, GT9XX_REG_STATUS, 0);
++			return -1;
++		}
++		for (int i = 0; i < count && n < max_pts; i++) {
++			const uint8_t *p = buf + (size_t)i * 8u;
++			int id = (int)(p[0] & 0x0fu);
++			if (id >= FT5435_MAX_POINTS) continue;
++			int x = (int)p[1] | ((int)p[2] << 8);
++			int y = (int)p[3] | ((int)p[4] << 8);
++			pts[n].id = id;
++			pts[n].x = x;
++			pts[n].y = y;
++			pts[n].down = true;
++			n++;
++		}
++	}
++	(void)santoni_gt9xx_write(tlmm, santoni_gt9xx_addr, GT9XX_REG_STATUS, 0);
++	return n;
++}
++
+ static void
+ santoni_pin_log(vm_offset_t tlmm, const char *name, uint32_t pin)
+ {
+@@ -4523,11 +4692,25 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 	    (unsigned)tlmm_gpio_get(tlmm, PIN_TOUCH_RST),
+ 	    (unsigned)tlmm_gpio_get(tlmm, PIN_TOUCH_INT));
+ 
++	santoni_gt9xx_addr = 0;
+ 	struct santoni_touch_point probe[10];
+ 	int prc = santoni_ft5435_read_points(tlmm, probe, 10);
++	const char *ft_err = santoni_i2c_diag.error;
++	const char *ft_stage = santoni_i2c_diag.stage;
++	uint8_t ft_reg = santoni_i2c_diag.reg;
++	size_t ft_byte = santoni_i2c_diag.byte;
+ 	if (prc >= 0) {
+ 		printf("SANTONI TOUCH: probe ok (I2C ACK at 0x38, points=%d)\n", prc);
++	} else if (santoni_gt9xx_identify(tlmm, rpm_on != 0)) {
++		prc = santoni_gt9xx_read_points(tlmm, probe, 10);
++		if (prc == GT9XX_NO_DATA) prc = 0;
++		printf("SANTONI TOUCH: probe ok (Goodix GT9xx at %#x, points=%d)\n",
++		    (unsigned)santoni_gt9xx_addr, prc);
+ 	} else {
++		santoni_i2c_diag.error = ft_err;
++		santoni_i2c_diag.stage = ft_stage;
++		santoni_i2c_diag.reg = ft_reg;
++		santoni_i2c_diag.byte = ft_byte;
+ 		if (prc == -1)
+ 			printf("SANTONI TOUCH: probe I2C %s stage=%s reg=%#x byte=%u\n",
+ 			    santoni_i2c_diag.error, santoni_i2c_diag.stage,
+@@ -4581,12 +4764,15 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 					active[id] = false;
+ 				}
+ 				santoni_ft_version = SANTONI_FT_UNKNOWN;
++				santoni_gt9xx_addr = 0;
+ 				tlmm_gpio_out_cfg(tlmm, PIN_TOUCH_RST, 0,
+ 				    TLMM_OE | TLMM_DRV_8MA | TLMM_PULL_UP);
+ 				delay(20 * 1000);
+ 				tlmm_gpio_out_cfg(tlmm, PIN_TOUCH_RST, 1,
+ 				    TLMM_OE | TLMM_DRV_8MA | TLMM_PULL_UP);
+ 				delay(300 * 1000);
++				if (santoni_ft5435_read_points(tlmm, probe, 10) < 0)
++					(void)santoni_gt9xx_identify(tlmm, true);
+ 			}
+ 		}
+ 
+@@ -4596,10 +4782,16 @@ santoni_keys_thread(__unused void *param, __unused wait_result_t wr)
+ 		bool touching = false;
+ 		for (int id = 0; id < 10; id++) touching |= active[id];
+ 		tick++;
+-		if (tlmm_gpio_get(tlmm, PIN_TOUCH_INT) == 0 || touching ||
+-		    (tick % 5) == 0) {
++		if (santoni_gt9xx_addr || tlmm_gpio_get(tlmm, PIN_TOUCH_INT) == 0 ||
++		    touching || (tick % 5) == 0) {
+ 			struct santoni_touch_point pts[10];
+-			int npts = santoni_ft5435_read_points(tlmm, pts, 10);
++			int npts = santoni_gt9xx_addr
++			    ? santoni_gt9xx_read_points(tlmm, pts, 10)
++			    : santoni_ft5435_read_points(tlmm, pts, 10);
++			if (npts == GT9XX_NO_DATA) {
++				delay_for_interval(10, NSEC_PER_MSEC);
++				continue;
++			}
+ 			last_rc = npts;
+ 			if (npts >= 0) {
+ 				reports++;

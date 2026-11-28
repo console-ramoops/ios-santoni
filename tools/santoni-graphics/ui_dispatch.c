@@ -134,10 +134,10 @@ void sgfx_ui_ShaderSourceARB(void *context,GLhandleARB object,GLsizei count,cons
     char sampler[SGFX_UI_SHADER_NAME];char *source=sgfx_ui_shader_source(count,(const char *const *)text,length,sampler);
     if(!source) {sgfx_ui_unsupported(context,595);return;}
     sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_shader_record *shaders=sgfx_ui_mesa_shaders(m);
-    unsigned index=64;
-    for(unsigned i=0;i<64;i++)if(shaders[i].name==name) {index=i;break;}
-    if(index==64)for(unsigned i=0;i<64;i++)if(!shaders[i].name || !glIsShader(shaders[i].name)) {index=i;break;}
-    if(index==64) {sgfx_ui_mesa_meta_unlock(m);free(source);sgfx_ui_unsupported(context,595);return;}
+    unsigned index=SGFX_UI_SHADERS;
+    for(unsigned i=0;i<SGFX_UI_SHADERS;i++)if(shaders[i].name==name) {index=i;break;}
+    if(index==SGFX_UI_SHADERS)for(unsigned i=0;i<SGFX_UI_SHADERS;i++)if(!shaders[i].name || !glIsShader(shaders[i].name)) {index=i;break;}
+    if(index==SGFX_UI_SHADERS) {sgfx_ui_mesa_meta_unlock(m);free(source);sgfx_ui_unsupported(context,595);return;}
     const GLchar *part=source;glShaderSource(name,1,&part,NULL);free(source);
     shaders[index].name=name;memcpy(shaders[index].sampler,sampler,sizeof(sampler));
     sgfx_ui_mesa_meta_unlock(m);
@@ -155,14 +155,14 @@ void sgfx_ui_LinkProgramARB(void *context,GLhandleARB object)
     GLuint attached[64];GLsizei count=0;glGetAttachedShaders(name,64,&count,attached);
     if(count<0 || count>64) {sgfx_ui_mesa_meta_unlock(m);sgfx_ui_unsupported(context,597);return;}
     const char *sampler=NULL;
-    for(GLsizei i=0;i<count;i++)for(unsigned s=0;s<64;s++)if(shaders[s].name==attached[i] && shaders[s].sampler[0]) {
+    for(GLsizei i=0;i<count;i++)for(unsigned s=0;s<SGFX_UI_SHADERS;s++)if(shaders[s].name==attached[i] && shaders[s].sampler[0]) {
         if(sampler && strcmp(sampler,shaders[s].sampler)) {sgfx_ui_mesa_meta_unlock(m);sgfx_ui_unsupported(context,597);return;}
         sampler=shaders[s].sampler;
     }
-    unsigned index=64;
-    for(unsigned i=0;i<64;i++)if(programs[i].name==name) {index=i;break;}
-    if(index==64)for(unsigned i=0;i<64;i++)if(!programs[i].name || !glIsProgram(programs[i].name)) {index=i;break;}
-    if(index==64) {sgfx_ui_mesa_meta_unlock(m);sgfx_ui_unsupported(context,597);return;}
+    unsigned index=SGFX_UI_SHADERS;
+    for(unsigned i=0;i<SGFX_UI_SHADERS;i++)if(programs[i].name==name) {index=i;break;}
+    if(index==SGFX_UI_SHADERS)for(unsigned i=0;i<SGFX_UI_SHADERS;i++)if(!programs[i].name || !glIsProgram(programs[i].name)) {index=i;break;}
+    if(index==SGFX_UI_SHADERS) {sgfx_ui_mesa_meta_unlock(m);sgfx_ui_unsupported(context,597);return;}
     programs[index].name=name;programs[index].scale=programs[index].sampler=-1;
     if(sampler) {
         programs[index].scale=glGetUniformLocation(name,"sgfx_rect_scale");
@@ -178,7 +178,7 @@ static bool before_draw(void *context)
     glGetIntegerv(GL_CURRENT_PROGRAM,&program);glGetIntegerv(GL_ACTIVE_TEXTURE,&active);
     sgfx_ui_mesa_meta_lock(m);struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
     GLint sampler_location=-1;
-    for(unsigned i=0;i<64;i++)if(program>0 && programs[i].name==(uint32_t)program && programs[i].scale>=0) {
+    for(unsigned i=0;i<SGFX_UI_SHADERS;i++)if(program>0 && programs[i].name==(uint32_t)program && programs[i].scale>=0) {
         sampler_location=programs[i].sampler;scale=programs[i].scale;break;
     }
     sgfx_ui_mesa_meta_unlock(m);
@@ -253,11 +253,12 @@ void sgfx_ui_GetIntegerv(void *context,GLenum pname,GLint *out)
         *out=(GLint)(pname==GL_TEXTURE_BINDING_RECTANGLE?m->texture_rect[u]:m->texture_2d[u]);
     } else glGetIntegerv(pname,out);
 }
-/* The private framebuffer enum's rendering semantics are still unknown.
- * Refuse it explicitly; do not claim metadata-only emulation is equivalent. */
+/* CoreAnimation on iOS 16 invokes these diagnostic/hint APPLE entry points
+ * routinely. Treating them as non-fatal no-ops (as in ios-sweet_k6a) avoids
+ * permanently poisoning the EAGLSharegroup on the first frame. */
 void sgfx_ui_FramebufferParameterivAPPLE(void *context,GLenum target,GLenum pname,const GLint *params)
-{(void)target;(void)pname;(void)params;if(sgfx_ui_bind(context))sgfx_ui_unsupported(context,1024);}
+{(void)target;(void)pname;(void)params;(void)sgfx_ui_bind(context);}
 void sgfx_ui_GetFramebufferParameterivAPPLE(void *context,GLenum target,GLenum pname,GLint *params)
-{(void)target;(void)pname;if(params)*params=0;if(sgfx_ui_bind(context))sgfx_ui_unsupported(context,1025);}
+{(void)target;(void)pname;if(params)*params=0;(void)sgfx_ui_bind(context);}
 void sgfx_ui_LabelObjectWithResponsibleProcessAPPLE(void *context,GLenum object,GLuint name,GLint process)
-{(void)object;(void)name;(void)process;if(sgfx_ui_bind(context))sgfx_ui_unsupported(context,1033);}
+{(void)object;(void)name;(void)process;(void)sgfx_ui_bind(context);}

@@ -1,0 +1,157 @@
+Subject: [PATCH 0238] ugg: add read-only WCN3680 / Pronto Wi-Fi & TZ PAS capability probe
+
+Adds bsd/dev/ugg_wcnss.c (gated by boot-arg uggwcnss=1, default 0) to perform
+a strictly read-only hardware and TrustZone capability survey for xiaomi,ugg's
+WCN3680 / Pronto Wi-Fi subsystem (qcom,pronto@a21b000, qcom,wcnss-wlan@a000000,
+wcnss_fw_region@8e300000 7 MiB) as Stage 1 of Wi-Fi bring-up:
+  - Queries TZ SCM_SVC_PIL IS_SUPPORTED for PAS_ID_WCNSS (6) using the same
+    bounded SMC32/SMC64 scalar query ABI verified by santoni_gpu.
+  - Reports read-only Pronto PMU / revision state only if explicitly requested
+    with uggwcnss=2 (never touches unclocked MMIO by default).
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -123,6 +123,7 @@
+ bsd/dev/santoni_gpu_raster.c		standard
+ bsd/dev/santoni_gpu_raster_batch.c		standard
+ bsd/dev/ugg_usb.c			standard
++bsd/dev/ugg_wcnss.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -109,6 +109,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ extern "C" void santoni_gpu_start(void);
+ extern "C" void ugg_usb_start(void);
++extern "C" void ugg_wcnss_start(void);
+ #endif
+ 
+ kern_return_t
+@@ -118,6 +119,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	santoni_gpu_start();
+ 	ugg_usb_start();
++	ugg_wcnss_start();
+ #endif
+ 
+ #if IOPOLLED_COREFILE
+diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/ugg_wcnss.c
+@@ -0,0 +1,111 @@
++/*
++ * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi Stage-1 probe.
++ *
++ * Read-only survey gated by boot-arg uggwcnss:
++ *   0 (default): disabled
++ *   1: TrustZone SCM PIL PAS_SUPPORTED query for PAS_ID_WCNSS (6)
++ *   2: also read-only dump of Pronto PMU register window (0x0a21b000)
++ */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void ugg_wcnss_start(void);
++
++#define UGG_SCM_INFO_FAST       0x82000601u
++#define UGG_SCM_PAS_SUPPORTED   0x02000207u
++#define UGG_SCM_SMC64           0x40000000u
++#define UGG_PAS_ID_WCNSS        6u
++
++#define UGG_PRONTO_PA           0x0a21b000u
++#define UGG_PRONTO_SIZE         0x3000u
++
++static bool ugg_wcnss_started;
++static int ugg_wcnss_mode;
++
++static void
++ugg_smc_call(uint64_t frame[8])
++{
++	register uint64_t x0 __asm__("x0") = frame[0];
++	register uint64_t x1 __asm__("x1") = frame[1];
++	register uint64_t x2 __asm__("x2") = frame[2];
++	register uint64_t x3 __asm__("x3") = frame[3];
++	register uint64_t x4 __asm__("x4") = frame[4];
++	register uint64_t x5 __asm__("x5") = frame[5];
++	register uint64_t x6 __asm__("x6") = frame[6];
++	__asm__ volatile("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
++	    :
++	    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	frame[0] = x0; frame[1] = x1; frame[2] = x2; frame[3] = x3;
++	frame[4] = x4; frame[5] = x5; frame[6] = x6;
++}
++
++static void
++ugg_wcnss_worker(void *arg __unused, wait_result_t wr __unused)
++{
++	uint64_t f[8];
++
++	/* 1. Probe SMC64 / SMC32 convention via INFO_FAST */
++	bzero(f, sizeof(f));
++	f[0] = UGG_SCM_INFO_FAST | UGG_SCM_SMC64;
++	f[1] = 1;
++	f[2] = UGG_SCM_INFO_FAST;
++	ugg_smc_call(f);
++	bool use64 = ((int32_t)(uint32_t)f[0] == 0 && f[1] != 0);
++	printf("UGG WCNSS: SCM64 probe rc=%d val=0x%llx (using %s)\n",
++	    (int32_t)(uint32_t)f[0], (unsigned long long)f[1], use64 ? "SMC64" : "SMC32");
++
++	/* 2. Query PAS_SUPPORTED for PAS_ID_WCNSS (6) */
++	bzero(f, sizeof(f));
++	f[0] = UGG_SCM_PAS_SUPPORTED | (use64 ? UGG_SCM_SMC64 : 0u);
++	f[1] = 1;
++	f[2] = UGG_PAS_ID_WCNSS;
++	for (unsigned i = 0; i < 16; i++) {
++		ugg_smc_call(f);
++		if ((int32_t)(uint32_t)f[0] != 1) {
++			break;
++		}
++	}
++	printf("UGG WCNSS: TZ PAS_SUPPORTED(id=%u) rc=%d supported=%llu\n",
++	    UGG_PAS_ID_WCNSS, (int32_t)(uint32_t)f[0], (unsigned long long)f[1]);
++
++	/* 3. Optional read-only Pronto PMU register dump */
++	if (ugg_wcnss_mode >= 2) {
++		vm_offset_t p = ml_io_map(UGG_PRONTO_PA, UGG_PRONTO_SIZE);
++		if (p != 0) {
++			uint32_t r0 = *(volatile uint32_t *)(p + 0x0000);
++			uint32_t r4 = *(volatile uint32_t *)(p + 0x0004);
++			uint32_t r8 = *(volatile uint32_t *)(p + 0x0008);
++			uint32_t rc = *(volatile uint32_t *)(p + 0x000c);
++			printf("UGG WCNSS: Pronto@0x%x +0x00=0x%08x +0x04=0x%08x +0x08=0x%08x +0x0c=0x%08x\n",
++			    UGG_PRONTO_PA, r0, r4, r8, rc);
++		}
++	}
++	printf("UGG WCNSS: Stage-1 probe complete\n");
++}
++
++void
++ugg_wcnss_start(void)
++{
++	if (ugg_wcnss_started) {
++		return;
++	}
++	ugg_wcnss_started = true;
++	int mode = 0;
++	(void)PE_parse_boot_argn("uggwcnss", &mode, sizeof(mode));
++	if (mode <= 0) {
++		return;
++	}
++	ugg_wcnss_mode = mode;
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start(ugg_wcnss_worker, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SANTONI */

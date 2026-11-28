@@ -1,11 +1,11 @@
 #include "ui_context.h"
 #include <pthread.h>
 #include <string.h>
-struct imported_texture {uint32_t name,seed;void *surface;bool inverted,dirty;
-    struct sgfx_ui_context *producer;};
+struct imported_texture {uint32_t name,seed,last_used;size_t resident;void *surface;
+    bool inverted,dirty,evicted,target;struct sgfx_ui_context *producer;};
 struct sgfx_ui_group {
     bool used,live;
-    uint32_t references,first_failure,first_slot;
+    uint32_t references,first_failure,first_slot,frame;
     struct sgfx_ui_surface_ops surface;
     struct imported_texture texture[SGFX_UI_TEXTURES];
 };
@@ -168,7 +168,9 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
     if(!unlocked)c->report.unlock_failed=true;
     if(!ok || !unlocked)return failure(c,SGFX_UI_TRANSFER,0);
     t->seed=seed;
-    if(output) {t->dirty=false;t->producer=NULL;c->report.frames++;c->report.sequence=sequence;}
+    t->last_used=c->group->frame;
+    if(!output) {t->evicted=false;t->resident=t->target?0:packed;}
+    else {t->dirty=false;t->producer=NULL;t->target=true;t->resident=0;c->report.frames++;c->report.sequence=sequence;}
     return true;
 }
 bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted)
@@ -190,8 +192,9 @@ done:
 bool sgfx_ui_context_refresh(struct sgfx_ui_context *c,uint32_t name)
 {
     pthread_mutex_lock(&registry);bool ok=false;
-    if(ready(c)) {struct imported_texture *t=find(c,name);ok=!t ||
-        ((!t->dirty || transfer(c,t,true,false)) && transfer(c,t,false,false));}
+    if(ready(c)) {struct imported_texture *t=find(c,name);
+        if(t)t->last_used=c->group->frame;
+        ok=!t || ((!t->dirty || transfer(c,t,true,false)) && transfer(c,t,false,t->evicted));}
     pthread_mutex_unlock(&registry);return ok;
 }
 bool sgfx_ui_context_dirty(struct sgfx_ui_context *c,uint32_t name)
@@ -199,9 +202,30 @@ bool sgfx_ui_context_dirty(struct sgfx_ui_context *c,uint32_t name)
     pthread_mutex_lock(&registry);bool ok=ready(c);
     if(ok) {struct imported_texture *t=find(c,name);if(t) {
         if(t->dirty && t->producer!=c)ok=failure(c,SGFX_UI_BIND,0);
-        else {t->dirty=true;t->producer=c;}
+        else {t->dirty=true;t->target=true;t->resident=0;t->producer=c;}
     }}
     pthread_mutex_unlock(&registry);return ok;
+}
+static void evict_over_budget(struct sgfx_ui_context *c)
+{
+    if(!c->backend.evict)return;
+    size_t resident=0;
+    for(unsigned i=0;i<SGFX_UI_TEXTURES;i++)resident+=c->group->texture[i].resident;
+    if(resident<=SGFX_UI_TEXTURE_BUDGET)return;
+    uint32_t frame=c->group->frame;
+    while(resident>SGFX_UI_TEXTURE_KEEP) {
+        struct imported_texture *oldest=NULL;
+        for(unsigned i=0;i<SGFX_UI_TEXTURES;i++) {
+            struct imported_texture *t=&c->group->texture[i];
+            if(!t->name || !t->resident || t->dirty || t->target || t->last_used+2u>frame)continue;
+            if(!oldest || t->last_used<oldest->last_used)oldest=t;
+        }
+        if(!oldest)break;
+        if(!c->backend.evict(c->backend.context,oldest->name))break;
+        resident-=oldest->resident;
+        oldest->resident=0;
+        oldest->evicted=true;
+    }
 }
 static bool flush(struct sgfx_ui_context *c)
 {
@@ -210,6 +234,8 @@ static bool flush(struct sgfx_ui_context *c)
         dirty=true;if(!transfer(c,&c->group->texture[i],true,false))return false;
     }
     if(!dirty && !c->backend.transfer.finish(c->backend.transfer.context))return failure(c,SGFX_UI_TRANSFER,0);
+    c->group->frame++;
+    evict_over_budget(c);
     return true;
 }
 bool sgfx_ui_context_flush(struct sgfx_ui_context *c)
