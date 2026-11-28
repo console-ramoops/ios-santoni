@@ -154,7 +154,7 @@ def build(mesa,output,eagl=False,ui_loader=False):
     cxx=subprocess.check_output(['xcrun','--sdk','iphoneos','--find','clang++'],text=True).strip()
     ar=subprocess.check_output(['xcrun','--sdk','iphoneos','--find','ar'],text=True).strip()
     target=['--target=arm64-apple-ios16.0','-isysroot',sdk,'-mcpu=cortex-a53',*IOS_CODEGEN_FLAGS]
-    defines=['-DSANTONI_GFX_MESA=1','-I'+str(own),'-I'+str(own/'include'),'-I'+str(uapi/'bsd/dev')]
+    defines=['-DSANTONI_GFX_MESA=1','-D_DARWIN_C_SOURCE=1','-I'+str(own),'-I'+str(own/'include'),'-I'+str(uapi/'bsd/dev')]
     cross=output/'ios-cross.txt'
     def array(items):return '['+', '.join(repr(item) for item in items)+']'
     cross.write_text('[binaries]\nc = '+array([cc,*target])+ '\ncpp = '+array([cxx,*target])+
