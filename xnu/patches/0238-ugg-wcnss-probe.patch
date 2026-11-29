@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,801 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -75,6 +75,7 @@ new file mode 100644
 +#include <pexpert/pexpert.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_map_address_t pmap_map_bd(vm_map_address_t, vm_map_offset_t, vm_map_offset_t, vm_prot_t);
 +extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
 +extern vnode_t rootvnode;
 +void ugg_wcnss_start(void);
