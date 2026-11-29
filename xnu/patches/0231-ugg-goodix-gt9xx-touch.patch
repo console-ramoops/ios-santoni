@@ -193,7 +193,7 @@ index dfd5b79..2db182b 100644
 +	size_t ft_byte = santoni_i2c_diag.byte;
  	if (prc >= 0) {
  		printf("SANTONI TOUCH: probe ok (I2C ACK at 0x38, points=%d)\n", prc);
-+	} else if (santoni_gt9xx_identify(tlmm, rpm_on != 0)) {
++	} else if (prc == -1 && santoni_gt9xx_identify(tlmm, rpm_on != 0)) {
 +		prc = santoni_gt9xx_read_points(tlmm, probe, 10);
 +		if (prc == GT9XX_NO_DATA) prc = 0;
 +		printf("SANTONI TOUCH: probe ok (Goodix GT9xx at %#x, points=%d)\n",
@@ -217,7 +217,7 @@ index dfd5b79..2db182b 100644
  				tlmm_gpio_out_cfg(tlmm, PIN_TOUCH_RST, 1,
  				    TLMM_OE | TLMM_DRV_8MA | TLMM_PULL_UP);
  				delay(300 * 1000);
-+				if (santoni_ft5435_read_points(tlmm, probe, 10) < 0)
++				if (santoni_ft5435_read_points(tlmm, probe, 10) == -1)
 +					(void)santoni_gt9xx_identify(tlmm, true);
  			}
  		}

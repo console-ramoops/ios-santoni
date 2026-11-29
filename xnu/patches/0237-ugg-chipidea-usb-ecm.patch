@@ -42,7 +42,7 @@ diff --git a/bsd/dev/ugg_usb.c b/bsd/dev/ugg_usb.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_usb.c
-@@ -0,0 +1,837 @@
+@@ -0,0 +1,933 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) ChipIdea HS-USB OTG device driver.
 + *
@@ -102,12 +102,16 @@ new file mode 100644
 +#define UGG_CI_SIZE             0x1000u
 +
 +#define CI_ID                   0x000u
++#define CI_AHB_MODE             0x098u
++#define CI_GENCONFIG            0x09cu
++#define CI_GENCONFIG_2          0x0a0u
 +#define CI_USBCMD               0x140u
 +#define CI_USBSTS               0x144u
 +#define CI_USBINTR              0x148u
 +#define CI_DEVICEADDR           0x154u
 +#define CI_ENDPTLISTADDR        0x158u
 +#define CI_BURSTSIZE            0x160u
++#define CI_ULPI_VIEWPORT        0x170u
 +#define CI_PORTSC               0x184u
 +#define CI_OTGSC                0x1a4u
 +#define CI_USBMODE              0x1a8u
@@ -117,11 +121,19 @@ new file mode 100644
 +#define CI_ENDPTSTAT            0x1b8u
 +#define CI_ENDPTCOMPLETE        0x1bcu
 +#define CI_ENDPTCTRL(n)         (0x1c0u + 4u * (n))
++#define CI_HS_PHY_CTRL          0x240u
++
++/* GENCONFIG_2 / ULPI bits */
++#define GEN2_SESS_VLD_CTRL_EN   (1u << 7)
++#define ULPI_WAKEUP             (1u << 31)
++#define ULPI_RUN                (1u << 30)
++#define ULPI_WRITE              (1u << 29)
 +
 +/* USBCMD bits */
 +#define USBCMD_RS               (1u << 0)
 +#define USBCMD_RST              (1u << 1)
 +#define USBCMD_SUTW             (1u << 13)
++#define USBCMD_SESS_VLD_CTRL    (1u << 25)
 +
 +/* USBSTS bits */
 +#define USBSTS_UI               (1u << 0)
@@ -210,6 +222,7 @@ new file mode 100644
 +	int         mode;
 +	bool        started;
 +	bool        configured;
++	bool        ip_configured;
 +	uint8_t     data_alt;
 +	uint32_t    ep0_expect_status_out;
 +	uint32_t    ep0_expect_status_in;
@@ -670,12 +683,24 @@ new file mode 100644
 +	}
 +	ifnet_set_lladdr(uu.ifp, uu_phone_mac, ETHER_ADDR_LEN);
 +
++	ifnet_set_flags(uu.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++}
++
++static bool
++uu_if_try_ipv4(void)
++{
++	if (uu.ifp == NULL || uu.ip_configured) {
++		return uu.ip_configured;
++	}
++	const char *step = "plumb";
 +	errno_t err = proto_plumb(PF_INET, uu.ifp);
 +	socket_t so = NULL;
 +	if (err == 0) {
++		step = "socket";
 +		err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
 +	}
 +	if (err == 0) {
++		step = "ioctl";
 +		struct ifaliasreq ifra;
 +		bzero(&ifra, sizeof(ifra));
 +		snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "ue0");
@@ -694,8 +719,55 @@ new file mode 100644
 +		err = sock_ioctl(so, SIOCAIFADDR, &ifra);
 +		sock_close(so);
 +	}
-+	ifnet_set_flags(uu.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
-+	printf("UGG USB: ue0 192.168.7.2/24 %s (err %d)\n", err ? "NOT configured" : "up", err);
++	if (err == 0) {
++		uu.ip_configured = true;
++		ifnet_set_flags(uu.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++		printf("UGG USB: ue0 192.168.7.2/24 up (err 0)\n");
++		return true;
++	}
++	static unsigned ipv4_warned;
++	if (++ipv4_warned <= 3) {
++		printf("UGG USB: ue0 IPv4 pending (%s err %d)\n", step, err);
++	}
++	return false;
++}
++
++static bool
++uu_ulpi_wait(uint32_t mask)
++{
++	for (unsigned i = 0; i < 2000; i++) {
++		if ((reg_rd(uu.ci, CI_ULPI_VIEWPORT) & mask) == 0) {
++			return true;
++		}
++		__builtin_arm_yield();
++	}
++	return false;
++}
++
++static bool
++uu_ulpi_rd(uint8_t reg, uint8_t *out)
++{
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_WAKEUP);
++	if (!uu_ulpi_wait(ULPI_WAKEUP)) {
++		return false;
++	}
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_RUN | ((uint32_t)reg << 16));
++	if (!uu_ulpi_wait(ULPI_RUN)) {
++		return false;
++	}
++	*out = (uint8_t)((reg_rd(uu.ci, CI_ULPI_VIEWPORT) >> 8) & 0xffu);
++	return true;
++}
++
++static bool
++uu_ulpi_wr(uint8_t reg, uint8_t val)
++{
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_WAKEUP);
++	if (!uu_ulpi_wait(ULPI_WAKEUP)) {
++		return false;
++	}
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_RUN | ULPI_WRITE | ((uint32_t)reg << 16) | val);
++	return uu_ulpi_wait(ULPI_RUN);
 +}
 +
 +static void
@@ -752,10 +824,14 @@ new file mode 100644
 +				lck_mtx_unlock(uu.lock);
 +			}
 +		}
-+		if ((++ticks % 30000u) == 0) {
-+			printf("UGG USB: ue0 rx %llu tx %llu setups %llu resets %llu PORTSC 0x%08x\n",
++		++ticks;
++		if (!uu.ip_configured && (ticks % 1000u) == 0 && ticks <= 30000u) {
++			(void)uu_if_try_ipv4();
++		}
++		if ((ticks % 30000u) == 0) {
++			printf("UGG USB: ue0 rx %llu tx %llu setups %llu resets %llu PORTSC 0x%08x OTGSC 0x%08x USBCMD 0x%08x\n",
 +			    uu.rx_frames, uu.tx_frames, uu.setups, uu.resets,
-+			    reg_rd(uu.ci, CI_PORTSC));
++			    reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_OTGSC), reg_rd(uu.ci, CI_USBCMD));
 +		}
 +		uu_sleep_ms(1);
 +	}
@@ -806,6 +882,8 @@ new file mode 100644
 +	printf("UGG USB: CI ID=0x%08x USBCMD=0x%08x USBSTS=0x%08x PORTSC=0x%08x USBMODE=0x%08x LIST=0x%08x\n",
 +	    reg_rd(uu.ci, CI_ID), reg_rd(uu.ci, CI_USBCMD), reg_rd(uu.ci, CI_USBSTS),
 +	    reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_USBMODE), reg_rd(uu.ci, CI_ENDPTLISTADDR));
++	printf("UGG USB: PHY GEN2=0x%08x OTGSC=0x%08x HS_PHY_CTRL=0x%08x\n",
++	    reg_rd(uu.ci, CI_GENCONFIG_2), reg_rd(uu.ci, CI_OTGSC), reg_rd(uu.ci, CI_HS_PHY_CTRL));
 +	if (uu.mode == 1) {
 +		printf("UGG USB: mode=1 read-only probe complete\n");
 +		return;
@@ -851,10 +929,28 @@ new file mode 100644
 +	qh0_in->next_dtd = DTD_TERMINATE;
 +	uu_sync(UGG_DQH_OFF, 16u * sizeof(struct ci_dqh));
 +
++	/* Qualcomm MSM8940 ChipIdea: enable software VBUS/Session-Valid override
++	 * (LK/fastboot clears these on disconnect before booting kernel). */
++	reg_wr(uu.ci, CI_GENCONFIG_2, reg_rd(uu.ci, CI_GENCONFIG_2) | GEN2_SESS_VLD_CTRL_EN);
++	uint8_t ulpi_fc = 0, ulpi_otg = 0;
++	bool ulpi_ok = uu_ulpi_rd(0x04u, &ulpi_fc);
++	if (ulpi_ok) {
++		(void)uu_ulpi_rd(0x0au, &ulpi_otg);
++		/* Ensure OPMODE=00 (Normal), SUSPENDM=1 (awake), clear host pulldowns */
++		uint8_t new_fc = (uint8_t)((ulpi_fc & ~0x18u) | 0x40u);
++		if (new_fc != ulpi_fc) {
++			(void)uu_ulpi_wr(0x04u, new_fc);
++		}
++		if (ulpi_otg & 0x06u) {
++			(void)uu_ulpi_wr(0x0au, (uint8_t)(ulpi_otg & ~0x06u));
++		}
++	}
 +	reg_wr(uu.ci, CI_ENDPTLISTADDR, (uint32_t)uu.dma_pa);
-+	reg_wr(uu.ci, CI_USBCMD, USBCMD_RS);
-+	printf("UGG USB: ChipIdea device running (USBMODE=0x%08x PORTSC=0x%08x)\n",
-+	    reg_rd(uu.ci, CI_USBMODE), reg_rd(uu.ci, CI_PORTSC));
++	reg_wr(uu.ci, CI_USBCMD, USBCMD_RS | USBCMD_SESS_VLD_CTRL);
++	printf("UGG USB: ChipIdea device running (USBMODE=0x%08x PORTSC=0x%08x USBCMD=0x%08x GEN2=0x%08x OTGSC=0x%08x ULPI=%u fc=0x%02x otg=0x%02x)\n",
++	    reg_rd(uu.ci, CI_USBMODE), reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_USBCMD),
++	    reg_rd(uu.ci, CI_GENCONFIG_2), reg_rd(uu.ci, CI_OTGSC),
++	    ulpi_ok ? 1u : 0u, (unsigned)ulpi_fc, (unsigned)ulpi_otg);
 +
 +	uu_poll_thread(NULL, 0);
 +}
