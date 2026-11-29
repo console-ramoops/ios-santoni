@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,476 @@
+@@ -0,0 +1,487 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -76,6 +76,7 @@ new file mode 100644
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern vnode_t rootvnode;
 +void ugg_wcnss_start(void);
 +
 +#define UGG_SCM_INFO_FAST       0x82000601u
@@ -341,6 +342,16 @@ new file mode 100644
 +		printf("UGG WCNSS: invalid MDT pa 0x%llx\n", (unsigned long long)mdt_pa);
 +		return;
 +	}
++
++	/* Wait for emmcroot0 to mount (rootvnode != NULLVP) before any vnode_open */
++	for (unsigned sec = 0; sec < 45 && rootvnode == NULLVP; sec++) {
++		ugg_wcnss_sleep_ms(1000);
++	}
++	if (rootvnode == NULLVP) {
++		printf("UGG WCNSS: timed out waiting for rootvnode\n");
++		return;
++	}
++	ugg_wcnss_sleep_ms(3000);
 +
 +	uint32_t mdt_len = 0;
 +	int err = ENOENT;
