@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,785 @@
+@@ -0,0 +1,793 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -252,44 +252,6 @@ new file mode 100644
 +	if (err == 0 && out_len != NULL) {
 +		*out_len = max_len - (uint32_t)resid;
 +	}
-+	return err;
-+}
-+
-+static int
-+ugg_load_segment_file(const char *path, vm_offset_t dst, uint32_t filesz, uint8_t *tmp)
-+{
-+	vfs_context_t ctx = vfs_context_create(NULL);
-+	if (ctx == NULL) {
-+		return ENOMEM;
-+	}
-+	vnode_t vp = NULLVP;
-+	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
-+	if (err != 0) {
-+		vfs_context_rele(ctx);
-+		return err;
-+	}
-+	uint32_t done = 0;
-+	while (done < filesz) {
-+		uint32_t want = filesz - done;
-+		if (want > UGG_CHUNK_SIZE) {
-+			want = UGG_CHUNK_SIZE;
-+		}
-+		int resid = 0;
-+		err = vn_rdwr(UIO_READ, vp, (caddr_t)tmp, (int)want, (off_t)done,
-+		    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
-+		if (err != 0) {
-+			break;
-+		}
-+		uint32_t got = want - (uint32_t)resid;
-+		if (got == 0) {
-+			err = EIO;
-+			break;
-+		}
-+		ugg_io_copy_in(dst + done, tmp, got);
-+		done += got;
-+	}
-+	(void)vnode_close(vp, FREAD, ctx);
-+	vfs_context_rele(ctx);
 +	return err;
 +}
 +
@@ -707,11 +669,8 @@ new file mode 100644
 +		return;
 +	}
 +
-+	vm_offset_t fw_va = ml_io_map(UGG_WCNSS_FW_PA, UGG_WCNSS_FW_SIZE);
-+	if (fw_va == 0) {
-+		printf("UGG WCNSS: fw_region map failed\n");
-+		return;
-+	}
++	/* Load ELF segments in bounded 64 KiB windows (ml_io_map + kmem_free)
++	 * so we never exhaust kernel io_map VA space alongside SMEM! */
 +	uint8_t *tmp = kalloc_data(UGG_CHUNK_SIZE, Z_WAITOK);
 +	if (tmp == NULL) {
 +		printf("UGG WCNSS: chunk buffer alloc failed\n");
@@ -724,10 +683,42 @@ new file mode 100644
 +			continue;
 +		}
 +		uint32_t rel = ph[i].p_paddr - min_pa;
++		uint32_t seg_pa = UGG_WCNSS_FW_PA + rel;
 +		if (ph[i].p_filesz > 0) {
 +			char seg_path[96];
 +			snprintf(seg_path, sizeof(seg_path), "%s/wcnss.b%02u", UGG_WCNSS_FW_DIR, i);
-+			err = ugg_load_segment_file(seg_path, fw_va + rel, ph[i].p_filesz, tmp);
++			vfs_context_t ctx = vfs_context_create(NULL);
++			vnode_t vp = NULLVP;
++			err = (ctx != NULL) ? vnode_open(seg_path, FREAD, 0, 0, &vp, ctx) : ENOMEM;
++			if (err != 0) {
++				if (ctx != NULL) vfs_context_rele(ctx);
++				printf("UGG WCNSS: failed opening %s (err=%d)\n", seg_path, err);
++				kfree_data(tmp, UGG_CHUNK_SIZE);
++				return;
++			}
++			uint32_t done = 0;
++			while (done < ph[i].p_filesz) {
++				uint32_t want = ph[i].p_filesz - done;
++				if (want > UGG_CHUNK_SIZE) want = UGG_CHUNK_SIZE;
++				int resid = 0;
++				err = vn_rdwr(UIO_READ, vp, (caddr_t)tmp, (int)want, (off_t)done,
++				    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++				if (err != 0 || (uint32_t)resid >= want) {
++					if (err == 0) err = EIO;
++					break;
++				}
++				uint32_t got = want - (uint32_t)resid;
++				uint32_t pa_base = (seg_pa + done) & ~0xfffu;
++				uint32_t pa_off = (seg_pa + done) & 0xfffu;
++				uint32_t map_sz = (pa_off + got + 0xfffu) & ~0xfffu;
++				vm_offset_t wva = ml_io_map(pa_base, map_sz);
++				if (wva == 0) { err = ENOMEM; break; }
++				ugg_io_copy_in(wva + pa_off, tmp, got);
++				kmem_free(kernel_map, wva, map_sz);
++				done += got;
++			}
++			(void)vnode_close(vp, FREAD, ctx);
++			vfs_context_rele(ctx);
 +			if (err != 0) {
 +				printf("UGG WCNSS: failed loading %s (err=%d)\n", seg_path, err);
 +				kfree_data(tmp, UGG_CHUNK_SIZE);
@@ -736,7 +727,24 @@ new file mode 100644
 +			loaded++;
 +		}
 +		if (ph[i].p_memsz > ph[i].p_filesz) {
-+			ugg_io_zero(fw_va + rel + ph[i].p_filesz, ph[i].p_memsz - ph[i].p_filesz);
++			uint32_t zpos = seg_pa + ph[i].p_filesz;
++			uint32_t zrem = ph[i].p_memsz - ph[i].p_filesz;
++			while (zrem > 0) {
++				uint32_t zstep = (zrem > UGG_CHUNK_SIZE) ? UGG_CHUNK_SIZE : zrem;
++				uint32_t pa_base = zpos & ~0xfffu;
++				uint32_t pa_off = zpos & 0xfffu;
++				uint32_t map_sz = (pa_off + zstep + 0xfffu) & ~0xfffu;
++				vm_offset_t wva = ml_io_map(pa_base, map_sz);
++				if (wva == 0) {
++					printf("UGG WCNSS: zero map failed at 0x%x\n", pa_base);
++					kfree_data(tmp, UGG_CHUNK_SIZE);
++					return;
++				}
++				ugg_io_zero(wva + pa_off, zstep);
++				kmem_free(kernel_map, wva, map_sz);
++				zpos += zstep;
++				zrem -= zstep;
++			}
 +		}
 +	}
 +	kfree_data(tmp, UGG_CHUNK_SIZE);
