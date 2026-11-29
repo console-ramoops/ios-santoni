@@ -153,7 +153,7 @@ static bool readback_proof(unsigned api,int retained_fd)
     unsigned clear_pixels=0,triangle_pixels=0;
     uint8_t pixels[64*64*4];
     struct sgfx_ui_gl transfer={.gles=c};struct sgfx_ui_transfer_ops transfer_ops={0};
-    struct sgfx_ui_surface surface={pixels,sizeof(pixels),0,64,64,64*4,SGFX_UI_BGRA,false};
+    struct sgfx_ui_surface surface={.base=pixels,.allocation_bytes=sizeof(pixels),.offset=0,.width=64,.height=64,.stride=64*4,.format=SGFX_UI_BGRA,.flip_y=false};
     if(!sgfx_gles_current(c) || sgfx_gles_api(c)!=api ||
         !sgfx_drm_status(c->fd,&start,&completed) || start!=completed)goto done;
     if(api==3) {

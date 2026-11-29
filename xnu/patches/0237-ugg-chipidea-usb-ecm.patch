@@ -42,7 +42,7 @@ diff --git a/bsd/dev/ugg_usb.c b/bsd/dev/ugg_usb.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_usb.c
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,837 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) ChipIdea HS-USB OTG device driver.
 + *
