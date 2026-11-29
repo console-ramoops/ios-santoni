@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,801 @@
+@@ -0,0 +1,871 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -441,8 +441,22 @@ new file mode 100644
 +	if (word_info) w_wr32(txinfo, 4u + 4u * 6u, 1u);
 +	else *(volatile uint8_t *)(txinfo + 4u + 6u) = 1u;
 +	ugg_wcnss_ring_doorbell();
-+	printf("UGG WCNSS: WCNSS_CTRL open handshake tx_st=%u rx_st=%u\n",
-+	    w_rd32(txinfo, 0), w_rd32(rxinfo, 0));
++
++	/* Wait for WCN3680 peer to reach SMD_OPENED (2) before sending VERSION_REQ! */
++	for (unsigned ms = 0; ms < 2000; ms += 10) {
++		rx_st = w_rd32(rxinfo, 0);
++		if (rx_st == 2u) {
++			break;
++		}
++		ugg_wcnss_sleep_ms(10);
++	}
++	/* Acknowledge peer fSTATE if set */
++	if (word_info) w_wr32(rxinfo, 4u + 4u * 6u, 0u);
++	else *(volatile uint8_t *)(rxinfo + 4u + 6u) = 0u;
++	printf("UGG WCNSS: WCNSS_CTRL open handshake tx_st=%u rx_st=%u (tx h=%u t=%u rx h=%u t=%u)\n",
++	    w_rd32(txinfo, 0), w_rd32(rxinfo, 0),
++	    w_rd32(txinfo, head_off), w_rd32(txinfo, tail_off),
++	    w_rd32(rxinfo, head_off), w_rd32(rxinfo, tail_off));
 +
 +	/* Send WCNSS_CTRL_VERSION_REQ: msg_type=0x01000001, msg_len=8 (SMD packet hdr 20B + 8B) */
 +	uint32_t smd_hdr[5] = { 8u, 0u, 0u, 0u, 0u };
@@ -456,6 +470,7 @@ new file mode 100644
 +	ugg_wcnss_ring_doorbell();
 +
 +	/* Poll RX FIFO for up to 3s for WCNSS_CTRL_VERSION_RSP */
++	bool got_ver = false;
 +	for (unsigned ms = 0; ms < 3000; ms += 20) {
 +		uint32_t rhead = w_rd32(rxinfo, head_off);
 +		uint32_t rtail = w_rd32(rxinfo, tail_off);
@@ -468,11 +483,12 @@ new file mode 100644
 +			uint32_t to_read = (plen < sizeof(pbuf)) ? plen : sizeof(pbuf);
 +			if (avail >= 20u + plen && plen > 0) {
 +				ugg_smd_read_ring(rxfifo, half_fifo, &rtail, pbuf, to_read);
-+				/* skip remainder if > 64 */
 +				for (uint32_t k = to_read; k < plen; k++) {
 +					if (++rtail >= half_fifo) rtail = 0;
 +				}
 +				w_wr32(rxinfo, tail_off, rtail);
++				if (word_info) w_wr32(rxinfo, 4u + 4u * 5u, 1u); /* fTAIL */
++				else *(volatile uint8_t *)(rxinfo + 4u + 5u) = 1u;
 +				ugg_wcnss_ring_doorbell();
 +				uint32_t rtype = 0, rlen = 0;
 +				if (to_read >= 8u) {
@@ -485,13 +501,67 @@ new file mode 100644
 +				    (to_read > 9) ? pbuf[9] : 0u,
 +				    (to_read > 10) ? pbuf[10] : 0u,
 +				    (to_read > 11) ? pbuf[11] : 0u);
-+				return;
++				got_ver = true;
++				break;
 +			}
 +		}
 +		ugg_wcnss_sleep_ms(20);
 +	}
-+	printf("UGG WCNSS: WCNSS_CTRL rx timeout (rhead=%u rtail=%u rx_st=%u)\n",
-+	    w_rd32(rxinfo, head_off), w_rd32(rxinfo, tail_off), w_rd32(rxinfo, 0));
++	if (!got_ver) {
++		printf("UGG WCNSS: WCNSS_CTRL rx timeout (tx h=%u t=%u rx h=%u t=%u rx_st=%u)\n",
++		    w_rd32(txinfo, head_off), w_rd32(txinfo, tail_off),
++		    w_rd32(rxinfo, head_off), w_rd32(rxinfo, tail_off), w_rd32(rxinfo, 0));
++		return;
++	}
++	/* Stage 3b: Download WCNSS_qcom_wlan_nv.bin via WCNSS_NV_DOWNLOAD (0x01000003) */
++	uint8_t *nv = kalloc_data(65536u, Z_WAITOK);
++	if (nv != NULL) {
++		char nv_path[96];
++		snprintf(nv_path, sizeof(nv_path), "%s/WCNSS_qcom_wlan_nv.bin", UGG_WCNSS_FW_DIR);
++		uint32_t nv_len = 0;
++		if (ugg_read_file_buf(nv_path, nv, 65536u, &nv_len) == 0 && nv_len > 4u) {
++			/* Skip 4-byte NV header? Linux wcnss_ctrl skips 4-byte header if nv_len > 4 */
++			const uint8_t *p = nv + 4u;
++			uint32_t rem = nv_len - 4u;
++			uint32_t frag = 0;
++			while (rem > 0) {
++				uint32_t chunk = (rem > 3072u) ? 3072u : rem;
++				uint32_t is_last = (rem <= 3072u) ? 1u : 0u;
++				uint32_t msg_len = 24u + chunk; /* 8B hdr + 16B nv_hdr + data */
++				uint32_t nv_hdr[6] = {
++					0x01000003u, /* WCNSS_NV_DOWNLOAD_REQ */
++					msg_len,
++					0u,          /* msg_flags */
++					frag,
++					is_last,
++					chunk
++				};
++				uint32_t shdr[5] = { msg_len, 0u, 0u, 0u, 0u };
++				/* Wait for TX FIFO space */
++				for (unsigned w = 0; w < 200; w++) {
++					uint32_t th = w_rd32(txinfo, head_off);
++					uint32_t tt = w_rd32(txinfo, tail_off);
++					uint32_t used = (th >= tt) ? (th - tt) : (half_fifo - tt + th);
++					if (half_fifo - used > 20u + msg_len + 4u) break;
++					ugg_wcnss_sleep_ms(10);
++				}
++				head = w_rd32(txinfo, head_off);
++				ugg_smd_write_ring(txfifo, half_fifo, &head, shdr, sizeof(shdr));
++				ugg_smd_write_ring(txfifo, half_fifo, &head, nv_hdr, sizeof(nv_hdr));
++				ugg_smd_write_ring(txfifo, half_fifo, &head, p, chunk);
++				w_wr32(txinfo, head_off, head);
++				if (word_info) w_wr32(txinfo, 4u + 4u * 4u, 1u);
++				else *(volatile uint8_t *)(txinfo + 4u + 4u) = 1u;
++				ugg_wcnss_ring_doorbell();
++				p += chunk;
++				rem -= chunk;
++				frag++;
++			}
++			printf("UGG WCNSS: NV_DOWNLOAD sent %u B in %u frags (tx h=%u t=%u)\n",
++			    nv_len - 4u, frag, w_rd32(txinfo, head_off), w_rd32(txinfo, tail_off));
++		}
++		kfree_data(nv, 65536u);
++	}
 +}
 +
 +static void

@@ -70,7 +70,11 @@ GLhandleARB sgfx_ui_GetHandleARB(void *context,GLenum pname)
     GLint name=0;glGetIntegerv(GL_CURRENT_PROGRAM,&name);return (GLhandleARB)(uintptr_t)(GLuint)name;
 }
 void sgfx_ui_Flush(void *context)
-{if(sgfx_ui_bind(context))sgfx_ui_context_flush(context);}
+{
+    static unsigned fl_seen;
+    if(++fl_seen<=6) {fprintf(stderr,"UGG EAGL: Flush #%u\n",fl_seen);(void)fflush(stderr);}
+    if(sgfx_ui_bind(context))sgfx_ui_context_flush(context);
+}
 void sgfx_ui_Finish(void *context) {sgfx_ui_Flush(context);}
 void sgfx_ui_FinishObjectAPPLE(void *context,GLenum object,GLint name)
 {(void)object;(void)name;sgfx_ui_Flush(context);}
@@ -120,6 +124,11 @@ void sgfx_ui_TexParameteri(void *context,GLenum target,GLenum pname,GLint value)
 void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachment,GLenum textarget,GLuint texture,GLint level)
 {
     if(!sgfx_ui_bind(context))return;
+    static unsigned fbo_seen;
+    if(++fbo_seen<=6) {
+        fprintf(stderr,"UGG EAGL: FboTex2D #%u tgt=0x%x att=0x%x textgt=0x%x tex=%u\n",fbo_seen,target,attachment,textarget,texture);
+        (void)fflush(stderr);
+    }
     if(textarget==GL_TEXTURE_RECTANGLE)textarget=GL_TEXTURE_2D;
     glFramebufferTexture2D(target,attachment,textarget,texture,level);
 }
@@ -152,7 +161,16 @@ void sgfx_ui_LinkProgramARB(void *context,GLhandleARB object)
     struct sgfx_ui_program_record *programs=sgfx_ui_mesa_programs(m);
     glLinkProgram(name);
     GLint linked=0;glGetProgramiv(name,GL_LINK_STATUS,&linked);
-    if(!linked) {sgfx_ui_mesa_meta_unlock(m);return;}
+    if(!linked) {
+        static unsigned link_fail;
+        if(++link_fail<=6) {
+            char logbuf[256]={0};GLsizei llen=0;
+            glGetProgramInfoLog(name,(GLsizei)sizeof(logbuf)-1,&llen,logbuf);
+            fprintf(stderr,"UGG EAGL: LinkProgram FAIL #%u prog=%u: %.200s\n",link_fail,name,logbuf);
+            (void)fflush(stderr);
+        }
+        sgfx_ui_mesa_meta_unlock(m);return;
+    }
     GLuint attached[64];GLsizei count=0;glGetAttachedShaders(name,64,&count,attached);
     if(count<0 || count>64) {sgfx_ui_mesa_meta_unlock(m);sgfx_ui_unsupported(context,597);return;}
     const char *sampler=NULL;

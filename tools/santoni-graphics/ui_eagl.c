@@ -222,7 +222,11 @@ static unsigned long api(id self,SEL command)
 static void *macro(id self,SEL command)
 {
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
-    if(c)return sgfx_ui_context_macro(c);
+    if(c) {
+        static unsigned mac_seen;
+        if(++mac_seen<=4) {fprintf(stderr,"UGG EAGL: getMacroContextPrivate #%u -> %p\n",mac_seen,(void *)sgfx_ui_context_macro(c));(void)fflush(stderr);}
+        return sgfx_ui_context_macro(c);
+    }
     IMP original=command==sel_registerName("GetMacroContextPrivate")?original_macro_upper:original_macro;
     return ((void *(*)(id,SEL))original)(self,command);
 }
