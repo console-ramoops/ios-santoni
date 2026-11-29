@@ -249,7 +249,18 @@ static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsign
 {
     if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE))return false;
     GLint texture=0;sgfx_ui_target(c,(GLenum)target);glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
-    return texture>0 && glGetError()==GL_NO_ERROR && sgfx_ui_context_attach(c,(uint32_t)texture,surface,inverted);
+    GLenum err=glGetError();
+    bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach(c,(uint32_t)texture,surface,inverted);
+    if(!ok) {
+        static unsigned att_fail;
+        if(++att_fail<=12) {
+            fprintf(stderr,"UGG EAGL: attach_surface fail #%u tex=%d glerr=0x%x %zux%zu fmt=0x%08x bpe=%zu planes=%zu\n",
+                att_fail,(int)texture,(unsigned)err,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),
+                (unsigned)IOSurfaceGetPixelFormat(surface),IOSurfaceGetBytesPerElement(surface),IOSurfaceGetPlaneCount(surface));
+            (void)fflush(stderr);
+        }
+    }
+    return ok;
 }
 static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned long target,unsigned long internal,
     uint32_t width,uint32_t height,unsigned long format,unsigned long type,uint32_t plane,bool inverted)
@@ -259,7 +270,15 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
         unsigned long,unsigned long,uint32_t,bool))original_tex)(self,command,surface,target,internal,width,height,format,type,plane,inverted);
     if(!surface || plane || width!=IOSurfaceGetWidth(surface) || height!=IOSurfaceGetHeight(surface) ||
         (internal!=GL_RGBA && internal!=GL_RGBA8 && internal!=GL_BGRA && internal!=GL_RGB) ||
-        (format!=GL_RGBA && format!=GL_BGRA && format!=GL_RGB) || type!=GL_UNSIGNED_BYTE)return false;
+        (format!=GL_RGBA && format!=GL_BGRA && format!=GL_RGB) || type!=GL_UNSIGNED_BYTE) {
+        static unsigned rej_count;
+        if(++rej_count<=12) {
+            fprintf(stderr,"UGG EAGL: texImageIOSurface reject #%u target=0x%lx int=0x%lx fmt=0x%lx type=0x%lx plane=%u %ux%u surf_fmt=0x%08x\n",
+                rej_count,target,internal,format,type,plane,width,height,surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u);
+            (void)fflush(stderr);
+        }
+        return false;
+    }
     return attach_surface(c,surface,target,inverted);
 }
 static bool attach(id self,SEL command,unsigned long target,IOSurfaceRef surface,bool inverted)

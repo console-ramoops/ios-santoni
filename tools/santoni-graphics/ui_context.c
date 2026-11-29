@@ -1,5 +1,6 @@
 #include "ui_context.h"
 #include <pthread.h>
+#include <stdio.h>
 #include <string.h>
 struct imported_texture {uint32_t name,seed,last_used;size_t resident;void *surface;
     bool inverted,dirty,evicted,target;struct sgfx_ui_context *producer;};
@@ -38,7 +39,12 @@ static bool ready(struct sgfx_ui_context *c)
 {return owned(c) && !c->report.first_failure && !c->group->first_failure;}
 static bool failure(struct sgfx_ui_context *c,unsigned why,uint32_t slot)
 {
-    if(!c->report.first_failure) {c->report.first_failure=why;c->report.first_slot=slot;}
+    if(!c->report.first_failure) {
+        c->report.first_failure=why;c->report.first_slot=slot;
+        fprintf(stderr,"UGG EAGL: context failure why=%u slot=%u frames=%u seq=%u\n",
+            why,slot,c->report.frames,c->report.sequence);
+        (void)fflush(stderr);
+    }
     if(!c->group->first_failure) {c->group->first_failure=why;c->group->first_slot=slot;}
     return false;
 }
@@ -170,7 +176,14 @@ static bool transfer(struct sgfx_ui_context *c,struct imported_texture *t,bool o
     t->seed=seed;
     t->last_used=c->group->frame;
     if(!output) {t->evicted=false;t->resident=t->target?0:packed;}
-    else {t->dirty=false;t->producer=NULL;t->target=true;t->resident=0;c->report.frames++;c->report.sequence=sequence;}
+    else {
+        t->dirty=false;t->producer=NULL;t->target=true;t->resident=0;c->report.frames++;c->report.sequence=sequence;
+        if(c->report.frames==1 || c->report.frames==10 || (c->report.frames%300u)==0) {
+            fprintf(stderr,"UGG EAGL: committed frame=%u seq=%u %ux%u fmt=0x%08x\n",
+                c->report.frames,sequence,surface.width,surface.height,surface.format);
+            (void)fflush(stderr);
+        }
+    }
     return true;
 }
 bool sgfx_ui_context_attach(struct sgfx_ui_context *c,uint32_t name,void *surface,bool inverted)
