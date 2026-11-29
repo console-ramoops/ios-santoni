@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,496 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -351,7 +351,9 @@ new file mode 100644
 +		printf("UGG WCNSS: timed out waiting for rootvnode\n");
 +		return;
 +	}
-+	ugg_wcnss_sleep_ms(3000);
++	/* Give launchd mount-phase-1 + sweetlog 15s to settle */
++	ugg_wcnss_sleep_ms(15000);
++	printf("UGG WCNSS: rootvnode ready; starting Stage-2 (mode=%d)\n", ugg_wcnss_mode);
 +
 +	uint32_t mdt_len = 0;
 +	int err = ENOENT;
@@ -386,9 +388,11 @@ new file mode 100644
 +	    UGG_SCM_ARGS2(0, 2), UGG_PAS_ID_WCNSS, mdt_pa, 0, &r1);
 +	printf("UGG WCNSS: PAS_INIT_IMAGE(id=6, pa=0x%llx) rc=%d r1=0x%llx\n",
 +	    (unsigned long long)mdt_pa, rc, (unsigned long long)r1);
-+	if (rc != 0) {
++	if (rc != 0 || ugg_wcnss_mode < 4) {
++		printf("UGG WCNSS: stopping after PAS_INIT_IMAGE (mode=%d rc=%d)\n", ugg_wcnss_mode, rc);
 +		return;
 +	}
++	ugg_wcnss_sleep_ms(2000);
 +
 +	/* Step 2: PAS_MEM_SETUP(id=6, 0x8e300000, 0x700000) */
 +	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_MEM_SETUP,
@@ -450,6 +454,11 @@ new file mode 100644
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	printf("UGG WCNSS: loaded %u ELF segments into 0x%x (span %u B)\n",
 +	    loaded, UGG_WCNSS_FW_PA, max_pa - min_pa);
++	if (ugg_wcnss_mode < 5) {
++		printf("UGG WCNSS: stopping after ELF load (mode=%d)\n", ugg_wcnss_mode);
++		return;
++	}
++	ugg_wcnss_sleep_ms(2000);
 +
 +	/* Step 4: PAS_AUTH_AND_RESET(id=6) */
 +	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_AUTH_RESET,
