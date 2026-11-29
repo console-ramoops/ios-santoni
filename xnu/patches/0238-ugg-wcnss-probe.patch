@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,508 @@
+@@ -0,0 +1,528 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -94,6 +94,8 @@ new file mode 100644
 +#define UGG_SCM_ARGS2(t0, t1)          (2u | ((uint32_t)(t0) << 4) | ((uint32_t)(t1) << 6))
 +#define UGG_SCM_ARGS3(t0, t1, t2)      (3u | ((uint32_t)(t0) << 4) | ((uint32_t)(t1) << 6) | ((uint32_t)(t2) << 8))
 +
++#define UGG_GCC_CRYPTO_PA       0x01816000u
++#define UGG_GCC_VOTE_PA         0x01845000u
 +#define UGG_PRONTO_PA           0x0a21b000u
 +#define UGG_PRONTO_SIZE         0x3000u
 +#define UGG_WCNSS_FW_PA         0x8e300000u
@@ -393,6 +395,24 @@ new file mode 100644
 +
 +	flush_dcache(mdt_va, UGG_MDT_BUF_SIZE, FALSE);
 +	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* Step 0: Vote ON GCC Crypto Engine (CE1) clocks required by TZ PAS_INIT_IMAGE */
++	vm_offset_t gcc_ce = ml_io_map(UGG_GCC_CRYPTO_PA, 0x1000u);
++	vm_offset_t gcc_vt = ml_io_map(UGG_GCC_VOTE_PA, 0x1000u);
++	if (gcc_ce != 0 && gcc_vt != 0) {
++		uint32_t vote = *(volatile uint32_t *)(gcc_vt + 0x004u);
++		*(volatile uint32_t *)(gcc_vt + 0x004u) = vote | 0x7u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		ugg_wcnss_sleep_ms(5);
++		printf("UGG WCNSS: CE1 clocks vote 0x%08x->0x%08x CBCR=[0x%08x 0x%08x 0x%08x] RCG=[0x%08x 0x%08x]\n",
++		    vote, *(volatile uint32_t *)(gcc_vt + 0x004u),
++		    *(volatile uint32_t *)(gcc_ce + 0x01cu),
++		    *(volatile uint32_t *)(gcc_ce + 0x020u),
++		    *(volatile uint32_t *)(gcc_ce + 0x024u),
++		    *(volatile uint32_t *)(gcc_ce + 0x004u),
++		    *(volatile uint32_t *)(gcc_ce + 0x008u));
++		ugg_wcnss_sleep_ms(6000);
++	}
 +
 +	/* Step 1: PAS_INIT_IMAGE(id=6, mdt_pa) */
 +	uint64_t r1 = 0;
