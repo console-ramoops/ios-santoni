@@ -234,6 +234,8 @@ static unsigned long set_parameter(id self,SEL command,uint32_t name,const int32
 {
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
     if(!c)return ((unsigned long (*)(id,SEL,uint32_t,const int32_t *))original_set_parameter)(self,command,name,value);
+    static unsigned sp_seen;
+    if(++sp_seen<=16) {fprintf(stderr,"UGG EAGL: setParam #%u name=0x%x val=%d\n",sp_seen,name,value?*value:-1);(void)fflush(stderr);}
     /* Rejected context settings never enter Mesa or the GPU. A rejected
      * request returns its API error and leaves an existing renderer usable. */
     return value?0x2710:0x271e;
@@ -242,13 +244,14 @@ static unsigned long get_parameter(id self,SEL command,uint32_t name,int32_t *va
 {
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
     if(!c)return ((unsigned long (*)(id,SEL,uint32_t,int32_t *))original_get_parameter)(self,command,name,value);
+    static unsigned gp_seen;
     /* Retained20H392 _gliGetInteger: numeric query0xe0 returns32-bit0x2060
      * before examining/binding any GL context. Its semantic name is unknown;
      * do not interpret it as a renderer/pixels/acceleration capability. EAGL
      * getParameter:to: forwards the zero-extended32-bit status unchanged. */
-    if(name==0xe0) {if(!value)return 0x271e;*value=0x2060;return 0;}
+    if(name==0xe0) {if(!value)return 0x271e;*value=0x2060;if(++gp_seen<=16){fprintf(stderr,"UGG EAGL: getParam #%u name=0x%x -> 0 val=0x%x\n",gp_seen,name,*value);(void)fflush(stderr);}return 0;}
     if(!value)return 0x271e;
-    *value=0;return 0x2710;
+    *value=0;if(++gp_seen<=16){fprintf(stderr,"UGG EAGL: getParam #%u name=0x%x -> 0x2710\n",gp_seen,name);(void)fflush(stderr);}return 0x2710;
 }
 static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsigned long target,bool inverted)
 {

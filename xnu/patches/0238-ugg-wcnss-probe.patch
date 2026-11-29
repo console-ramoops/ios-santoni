@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,871 @@
+@@ -0,0 +1,940 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -402,165 +402,226 @@ new file mode 100644
 +	*tail = t;
 +}
 +
-+static void
-+ugg_smd_wcnss_ctrl_handshake(vm_offset_t info, vm_offset_t fifo, uint32_t fsz, bool word_info)
++struct ugg_smd_chan {
++	const char *name;
++	vm_offset_t txinfo, rxinfo, txfifo, rxfifo;
++	uint32_t half_fifo, tail_off, head_off;
++	bool word_info;
++};
++
++static bool
++ugg_smd_open_chan(struct ugg_smd_chan *ch, const char *name,
++    vm_offset_t info, vm_offset_t fifo, uint32_t fsz, bool word_info)
 +{
 +	uint32_t half = word_info ? 44u : 20u;
-+	uint32_t tail_off = word_info ? 36u : 12u;
-+	uint32_t head_off = word_info ? 40u : 16u;
-+	vm_offset_t txinfo = info;
-+	vm_offset_t rxinfo = info + half;
-+	uint32_t half_fifo = fsz / 2u;
-+	vm_offset_t txfifo = fifo;
-+	vm_offset_t rxfifo = fifo + half_fifo;
++	ch->name = name;
++	ch->word_info = word_info;
++	ch->tail_off = word_info ? 36u : 12u;
++	ch->head_off = word_info ? 40u : 16u;
++	ch->txinfo = info;
++	ch->rxinfo = info + half;
++	ch->half_fifo = fsz / 2u;
++	ch->txfifo = fifo;
++	ch->rxfifo = fifo + ch->half_fifo;
 +
-+	printf("UGG WCNSS: WCNSS_CTRL info=0x%lx fifo=0x%lx half_fifo=%u word=%u tx_st=%u rx_st=%u\n",
-+	    (unsigned long)info, (unsigned long)fifo, half_fifo, word_info ? 1u : 0u,
-+	    w_rd32(txinfo, 0), w_rd32(rxinfo, 0));
++	printf("UGG WCNSS: %s info=0x%lx fifo=0x%lx half_fifo=%u word=%u tx_st=%u rx_st=%u\n",
++	    name, (unsigned long)info, (unsigned long)fifo, ch->half_fifo,
++	    word_info ? 1u : 0u, w_rd32(ch->txinfo, 0), w_rd32(ch->rxinfo, 0));
 +
-+	/* Open TX side (SMD_OPENING -> SMD_OPENED) */
-+	w_wr32(txinfo, tail_off, 0);
-+	w_wr32(txinfo, head_off, 0);
-+	w_wr32(txinfo, 0, 1u); /* SMD_OPENING */
++	w_wr32(ch->txinfo, ch->tail_off, 0);
++	w_wr32(ch->txinfo, ch->head_off, 0);
++	w_wr32(ch->txinfo, 0, 1u); /* SMD_OPENING */
 +	for (uint32_t f = 0; f < 8u; f++) {
 +		uint32_t val = (f == 0 || f == 1 || f == 2 || f == 6) ? 1u : 0u; /* DSR,CTS,CD,fSTATE */
-+		if (word_info) w_wr32(txinfo, 4u + 4u * f, val);
-+		else *(volatile uint8_t *)(txinfo + 4u + f) = (uint8_t)val;
++		if (word_info) w_wr32(ch->txinfo, 4u + 4u * f, val);
++		else *(volatile uint8_t *)(ch->txinfo + 4u + f) = (uint8_t)val;
 +	}
 +	ugg_wcnss_ring_doorbell();
 +
 +	uint32_t rx_st = 0;
 +	for (unsigned ms = 0; ms < 2000; ms += 10) {
-+		rx_st = w_rd32(rxinfo, 0);
-+		if (rx_st == 1u || rx_st == 2u) {
-+			break;
-+		}
++		rx_st = w_rd32(ch->rxinfo, 0);
++		if (rx_st == 1u || rx_st == 2u) break;
 +		ugg_wcnss_sleep_ms(10);
 +	}
-+	w_wr32(txinfo, 0, 2u); /* SMD_OPENED */
-+	if (word_info) w_wr32(txinfo, 4u + 4u * 6u, 1u);
-+	else *(volatile uint8_t *)(txinfo + 4u + 6u) = 1u;
++	w_wr32(ch->txinfo, 0, 2u); /* SMD_OPENED */
++	if (word_info) w_wr32(ch->txinfo, 4u + 4u * 6u, 1u);
++	else *(volatile uint8_t *)(ch->txinfo + 4u + 6u) = 1u;
 +	ugg_wcnss_ring_doorbell();
 +
-+	/* Wait for WCN3680 peer to reach SMD_OPENED (2) before sending VERSION_REQ! */
 +	for (unsigned ms = 0; ms < 2000; ms += 10) {
-+		rx_st = w_rd32(rxinfo, 0);
-+		if (rx_st == 2u) {
-+			break;
-+		}
++		rx_st = w_rd32(ch->rxinfo, 0);
++		if (rx_st == 2u) break;
 +		ugg_wcnss_sleep_ms(10);
 +	}
-+	/* Acknowledge peer fSTATE if set */
-+	if (word_info) w_wr32(rxinfo, 4u + 4u * 6u, 0u);
-+	else *(volatile uint8_t *)(rxinfo + 4u + 6u) = 0u;
-+	printf("UGG WCNSS: WCNSS_CTRL open handshake tx_st=%u rx_st=%u (tx h=%u t=%u rx h=%u t=%u)\n",
-+	    w_rd32(txinfo, 0), w_rd32(rxinfo, 0),
-+	    w_rd32(txinfo, head_off), w_rd32(txinfo, tail_off),
-+	    w_rd32(rxinfo, head_off), w_rd32(rxinfo, tail_off));
++	if (word_info) w_wr32(ch->rxinfo, 4u + 4u * 6u, 0u);
++	else *(volatile uint8_t *)(ch->rxinfo + 4u + 6u) = 0u;
++	printf("UGG WCNSS: %s open tx_st=%u rx_st=%u (tx h=%u t=%u rx h=%u t=%u)\n",
++	    name, w_rd32(ch->txinfo, 0), w_rd32(ch->rxinfo, 0),
++	    w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++	    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off));
++	return w_rd32(ch->rxinfo, 0) == 2u;
++}
 +
-+	/* Send WCNSS_CTRL_VERSION_REQ: Linux wcnss_msg_hdr = { type, flags, len } = 12 B */
-+	uint32_t smd_hdr[5] = { 12u, 0u, 0u, 0u, 0u };
-+	uint32_t ver_req[3] = { 0x01000001u, 0u, 12u };
-+	uint32_t head = w_rd32(txinfo, head_off);
-+	ugg_smd_write_ring(txfifo, half_fifo, &head, smd_hdr, sizeof(smd_hdr));
-+	ugg_smd_write_ring(txfifo, half_fifo, &head, ver_req, sizeof(ver_req));
-+	w_wr32(txinfo, head_off, head);
-+	if (word_info) w_wr32(txinfo, 4u + 4u * 4u, 1u); /* fHEAD */
-+	else *(volatile uint8_t *)(txinfo + 4u + 4u) = 1u;
++static bool
++ugg_smd_send_pkt(const struct ugg_smd_chan *ch, const void *hdr, uint32_t hlen,
++    const void *data, uint32_t dlen)
++{
++	uint32_t total = hlen + dlen;
++	uint32_t shdr[5] = { total, 0u, 0u, 0u, 0u };
++	for (unsigned w = 0; w < 200; w++) {
++		uint32_t th = w_rd32(ch->txinfo, ch->head_off);
++		uint32_t tt = w_rd32(ch->txinfo, ch->tail_off);
++		uint32_t used = (th >= tt) ? (th - tt) : (ch->half_fifo - tt + th);
++		if (ch->half_fifo - used > 20u + total + 4u) break;
++		ugg_wcnss_sleep_ms(10);
++	}
++	uint32_t head = w_rd32(ch->txinfo, ch->head_off);
++	ugg_smd_write_ring(ch->txfifo, ch->half_fifo, &head, shdr, sizeof(shdr));
++	if (hlen > 0) ugg_smd_write_ring(ch->txfifo, ch->half_fifo, &head, hdr, hlen);
++	if (dlen > 0) ugg_smd_write_ring(ch->txfifo, ch->half_fifo, &head, data, dlen);
++	w_wr32(ch->txinfo, ch->head_off, head);
++	if (ch->word_info) w_wr32(ch->txinfo, 4u + 4u * 4u, 1u); /* fHEAD */
++	else *(volatile uint8_t *)(ch->txinfo + 4u + 4u) = 1u;
 +	ugg_wcnss_ring_doorbell();
++	return true;
++}
 +
-+	/* Poll RX FIFO for up to 3s for WCNSS_CTRL_VERSION_RSP */
-+	bool got_ver = false;
-+	for (unsigned ms = 0; ms < 3000; ms += 20) {
-+		uint32_t rhead = w_rd32(rxinfo, head_off);
-+		uint32_t rtail = w_rd32(rxinfo, tail_off);
-+		uint32_t avail = (rhead >= rtail) ? (rhead - rtail) : (half_fifo - rtail + rhead);
++static uint32_t
++ugg_smd_recv_pkt(const struct ugg_smd_chan *ch, uint8_t *buf, uint32_t cap, unsigned timeout_ms)
++{
++	for (unsigned ms = 0; ms < timeout_ms; ms += 10) {
++		uint32_t rhead = w_rd32(ch->rxinfo, ch->head_off);
++		uint32_t rtail = w_rd32(ch->rxinfo, ch->tail_off);
++		uint32_t avail = (rhead >= rtail) ? (rhead - rtail) : (ch->half_fifo - rtail + rhead);
 +		if (avail >= 20u) {
 +			uint32_t rhdr[5];
-+			ugg_smd_read_ring(rxfifo, half_fifo, &rtail, rhdr, sizeof(rhdr));
++			ugg_smd_read_ring(ch->rxfifo, ch->half_fifo, &rtail, rhdr, sizeof(rhdr));
 +			uint32_t plen = rhdr[0];
-+			uint8_t pbuf[64];
-+			uint32_t to_read = (plen < sizeof(pbuf)) ? plen : sizeof(pbuf);
-+			if (avail >= 20u + plen && plen > 0) {
-+				ugg_smd_read_ring(rxfifo, half_fifo, &rtail, pbuf, to_read);
++			if (plen > 0 && avail >= 20u + plen) {
++				uint32_t to_read = (plen < cap) ? plen : cap;
++				ugg_smd_read_ring(ch->rxfifo, ch->half_fifo, &rtail, buf, to_read);
 +				for (uint32_t k = to_read; k < plen; k++) {
-+					if (++rtail >= half_fifo) rtail = 0;
++					if (++rtail >= ch->half_fifo) rtail = 0;
 +				}
-+				w_wr32(rxinfo, tail_off, rtail);
-+				if (word_info) w_wr32(rxinfo, 4u + 4u * 5u, 1u); /* fTAIL */
-+				else *(volatile uint8_t *)(rxinfo + 4u + 5u) = 1u;
++				w_wr32(ch->rxinfo, ch->tail_off, rtail);
++				if (ch->word_info) w_wr32(ch->rxinfo, 4u + 4u * 5u, 1u); /* fTAIL */
++				else *(volatile uint8_t *)(ch->rxinfo + 4u + 5u) = 1u;
 +				ugg_wcnss_ring_doorbell();
-+				uint32_t rtype = 0, rflags = 0, rlen = 0;
-+				if (to_read >= 12u) {
-+					memcpy(&rtype, pbuf, 4);
-+					memcpy(&rflags, pbuf + 4, 4);
-+					memcpy(&rlen, pbuf + 8, 4);
-+				}
-+				printf("UGG WCNSS: VERSION_RSP len=%u type=0x%08x flags=0x%x hdrlen=%u ver=%u.%u.%u.%u!\n",
-+				    plen, rtype, rflags, rlen,
-+				    (to_read > 12) ? pbuf[12] : 0u,
-+				    (to_read > 13) ? pbuf[13] : 0u,
-+				    (to_read > 14) ? pbuf[14] : 0u,
-+				    (to_read > 15) ? pbuf[15] : 0u);
-+				got_ver = true;
++				return plen;
++			}
++		}
++		ugg_wcnss_sleep_ms(10);
++	}
++	return 0;
++}
++
++static bool
++ugg_wcnss_ctrl_setup(struct ugg_smd_chan *ch)
++{
++	/* Linux drivers/soc/qcom/wcnss_ctrl.c:
++	 * struct wcnss_msg_hdr { u32 type; u32 len; } (8 bytes!)
++	 * WCNSS_VERSION_REQ     = 0x01000000, WCNSS_VERSION_RESP     = 0x01000001
++	 * WCNSS_DOWNLOAD_NV_REQ = 0x01000002, WCNSS_DOWNLOAD_NV_RESP = 0x01000003 */
++	uint32_t ver_req[2] = { 0x01000000u, 8u };
++	ugg_smd_send_pkt(ch, ver_req, sizeof(ver_req), NULL, 0);
++
++	uint8_t pbuf[64];
++	uint32_t plen = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 3000);
++	if (plen == 0) {
++		printf("UGG WCNSS: WCNSS_CTRL rx timeout (tx h=%u t=%u rx h=%u t=%u rx_st=%u)\n",
++		    w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++		    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off),
++		    w_rd32(ch->rxinfo, 0));
++		return false;
++	}
++	uint32_t rtype = 0, rlen = 0;
++	if (plen >= 8u) {
++		memcpy(&rtype, pbuf, 4);
++		memcpy(&rlen, pbuf + 4, 4);
++	}
++	printf("UGG WCNSS: VERSION_RSP len=%u type=0x%08x hdrlen=%u ver=%u.%u.%u.%u\n",
++	    plen, rtype, rlen,
++	    (plen > 8) ? pbuf[8] : 0u, (plen > 9) ? pbuf[9] : 0u,
++	    (plen > 10) ? pbuf[10] : 0u, (plen > 11) ? pbuf[11] : 0u);
++
++	/* Stage 3b: Download WCNSS_qcom_wlan_nv.bin via WCNSS_DOWNLOAD_NV_REQ (0x01000002).
++	 * Header is 16 bytes: { u32 type, u32 len, u16 seq, u16 last, u32 frag_size }. */
++	uint8_t *nv = kalloc_data(65536u, Z_WAITOK);
++	if (nv == NULL) return false;
++	char nv_path[96];
++	snprintf(nv_path, sizeof(nv_path), "%s/WCNSS_qcom_wlan_nv.bin", UGG_WCNSS_FW_DIR);
++	uint32_t nv_len = 0;
++	bool nv_ok = false;
++	if (ugg_read_file_buf(nv_path, nv, 65536u, &nv_len) == 0 && nv_len > 0) {
++		const uint8_t *p = nv;
++		uint32_t rem = nv_len;
++		uint16_t frag = 0;
++		uint8_t last_status = 0xffu;
++		while (rem > 0) {
++			uint32_t chunk = (rem > 3072u) ? 3072u : rem;
++			uint16_t is_last = (rem <= 3072u) ? 1u : 0u;
++			uint32_t msg_len = 16u + chunk;
++			uint8_t nhdr[16];
++			uint32_t t = 0x01000002u;
++			memcpy(nhdr + 0, &t, 4);
++			memcpy(nhdr + 4, &msg_len, 4);
++			memcpy(nhdr + 8, &frag, 2);
++			memcpy(nhdr + 10, &is_last, 2);
++			memcpy(nhdr + 12, &chunk, 4);
++			ugg_smd_send_pkt(ch, nhdr, sizeof(nhdr), p, chunk);
++			uint32_t r = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 2000);
++			if (r >= 9u) {
++				last_status = pbuf[8];
++			} else {
++				printf("UGG WCNSS: NV_DOWNLOAD frag=%u rsp timeout (r=%u)\n", frag, r);
 +				break;
 +			}
++			p += chunk;
++			rem -= chunk;
++			frag++;
 +		}
-+		ugg_wcnss_sleep_ms(20);
-+	}
-+	if (!got_ver) {
-+		printf("UGG WCNSS: WCNSS_CTRL rx timeout (tx h=%u t=%u rx h=%u t=%u rx_st=%u)\n",
-+		    w_rd32(txinfo, head_off), w_rd32(txinfo, tail_off),
-+		    w_rd32(rxinfo, head_off), w_rd32(rxinfo, tail_off), w_rd32(rxinfo, 0));
-+		return;
-+	}
-+	/* Stage 3b: Download WCNSS_qcom_wlan_nv.bin via WCNSS_NV_DOWNLOAD (0x01000003) */
-+	uint8_t *nv = kalloc_data(65536u, Z_WAITOK);
-+	if (nv != NULL) {
-+		char nv_path[96];
-+		snprintf(nv_path, sizeof(nv_path), "%s/WCNSS_qcom_wlan_nv.bin", UGG_WCNSS_FW_DIR);
-+		uint32_t nv_len = 0;
-+		if (ugg_read_file_buf(nv_path, nv, 65536u, &nv_len) == 0 && nv_len > 4u) {
-+			const uint8_t *p = nv + 4u;
-+			uint32_t rem = nv_len - 4u;
-+			uint32_t frag = 0;
-+			while (rem > 0) {
-+				uint32_t chunk = (rem > 3072u) ? 3072u : rem;
-+				uint32_t is_last = (rem <= 3072u) ? 1u : 0u;
-+				uint32_t msg_len = 24u + chunk; /* 12B wcnss_msg_hdr + 12B nv_hdr + data */
-+				uint32_t nv_hdr[6] = {
-+					0x01000003u, /* WCNSS_NV_DOWNLOAD_REQ */
-+					0u,          /* msg_flags */
-+					msg_len,
-+					frag,
-+					is_last,
-+					chunk
-+				};
-+				uint32_t shdr[5] = { msg_len, 0u, 0u, 0u, 0u };
-+				/* Wait for TX FIFO space */
-+				for (unsigned w = 0; w < 200; w++) {
-+					uint32_t th = w_rd32(txinfo, head_off);
-+					uint32_t tt = w_rd32(txinfo, tail_off);
-+					uint32_t used = (th >= tt) ? (th - tt) : (half_fifo - tt + th);
-+					if (half_fifo - used > 20u + msg_len + 4u) break;
-+					ugg_wcnss_sleep_ms(10);
-+				}
-+				head = w_rd32(txinfo, head_off);
-+				ugg_smd_write_ring(txfifo, half_fifo, &head, shdr, sizeof(shdr));
-+				ugg_smd_write_ring(txfifo, half_fifo, &head, nv_hdr, sizeof(nv_hdr));
-+				ugg_smd_write_ring(txfifo, half_fifo, &head, p, chunk);
-+				w_wr32(txinfo, head_off, head);
-+				if (word_info) w_wr32(txinfo, 4u + 4u * 4u, 1u);
-+				else *(volatile uint8_t *)(txinfo + 4u + 4u) = 1u;
-+				ugg_wcnss_ring_doorbell();
-+				p += chunk;
-+				rem -= chunk;
-+				frag++;
++		nv_ok = (rem == 0);
++		printf("UGG WCNSS: NV_DOWNLOAD %s (%u B in %u frags, status=%u)\n",
++		    nv_ok ? "OK" : "FAILED", nv_len, frag, last_status);
++		if (nv_ok) {
++			uint32_t cbc = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 500);
++			if (cbc >= 8u) {
++				uint32_t ct = 0;
++				memcpy(&ct, pbuf, 4);
++				printf("UGG WCNSS: post-NV ctrl msg len=%u type=0x%08x\n", cbc, ct);
 +			}
-+			printf("UGG WCNSS: NV_DOWNLOAD sent %u B in %u frags (tx h=%u t=%u)\n",
-+			    nv_len - 4u, frag, w_rd32(txinfo, head_off), w_rd32(txinfo, tail_off));
 +		}
-+		kfree_data(nv, 65536u);
++	}
++	kfree_data(nv, 65536u);
++	return nv_ok;
++}
++
++static void
++ugg_wlan_ctrl_start(struct ugg_smd_chan *ch)
++{
++	/* Stage 3c: Linux drivers/net/wireless/ath/wcn36xx/hal.h:
++	 * wcn36xx_hal_msg_header { u16 msg_type=0, u16 msg_version=0, u32 len=16 }
++	 * wcn36xx_hal_mac_start_parameters { u32 driver_type=0, u32 cfg_len=0 } */
++	uint32_t start_req[4] = { 0x00000000u, 16u, 0u, 0u };
++	ugg_smd_send_pkt(ch, start_req, sizeof(start_req), NULL, 0);
++
++	uint8_t pbuf[64];
++	uint32_t plen = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 3000);
++	if (plen >= 12u) {
++		uint16_t mtype = 0, mver = 0, status = 0;
++		uint32_t mlen = 0;
++		memcpy(&mtype, pbuf + 0, 2);
++		memcpy(&mver, pbuf + 2, 2);
++		memcpy(&mlen, pbuf + 4, 4);
++		memcpy(&status, pbuf + 8, 2);
++		printf("UGG WCNSS: HAL_START_RSP len=%u type=%u ver=%u hdrlen=%u status=%u stas=%u bss=%u!\n",
++		    plen, mtype, mver, mlen, status,
++		    (plen > 10) ? pbuf[10] : 0u, (plen > 11) ? pbuf[11] : 0u);
++	} else {
++		printf("UGG WCNSS: HAL_START_RSP timeout (len=%u tx h=%u t=%u rx h=%u t=%u)\n",
++		    plen, w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++		    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off));
 +	}
 +}
 +
@@ -579,9 +640,9 @@ new file mode 100644
 +		{ 13u,  14u,  338u, false },
 +		{ 266u, 138u, 202u, true  },
 +	};
-+	vm_offset_t ctrl_info = 0, ctrl_fifo = 0;
-+	uint32_t ctrl_fsz = 0;
-+	bool ctrl_word = false;
++	vm_offset_t ctrl_info = 0, ctrl_fifo = 0, wlan_info = 0, wlan_fifo = 0;
++	uint32_t ctrl_fsz = 0, wlan_fsz = 0;
++	bool ctrl_word = false, wlan_word = false;
 +	unsigned found_wcnss = 0;
 +
 +	for (unsigned t = 0; t < 2; t++) {
@@ -604,18 +665,26 @@ new file mode 100644
 +				printf("UGG WCNSS: SMD edge=6 tbl=%u ch='%s' cid=%u flags=0x%08x\n",
 +				    t, name, cid, flags);
 +				if (strcmp(name, "WCNSS_CTRL") == 0 && ctrl_info == 0) {
-+					uint32_t isz = 0, fsz = 0;
-+					ctrl_info = ugg_smem_get(tbls[t].info + cid, &isz);
-+					ctrl_fifo = ugg_smem_get(tbls[t].fifo + cid, &fsz);
-+					ctrl_fsz = fsz;
++					ctrl_info = ugg_smem_get(tbls[t].info + cid, NULL);
++					ctrl_fifo = ugg_smem_get(tbls[t].fifo + cid, &ctrl_fsz);
 +					ctrl_word = tbls[t].word;
++				} else if (strcmp(name, "WLAN_CTRL") == 0 && wlan_info == 0) {
++					wlan_info = ugg_smem_get(tbls[t].info + cid, NULL);
++					wlan_fifo = ugg_smem_get(tbls[t].fifo + cid, &wlan_fsz);
++					wlan_word = tbls[t].word;
 +				}
 +			}
 +		}
 +	}
 +	printf("UGG WCNSS: total edge-6 SMD channels found=%u\n", found_wcnss);
-+	if (ctrl_info != 0 && ctrl_fifo != 0 && ctrl_fsz >= 256u) {
-+		ugg_smd_wcnss_ctrl_handshake(ctrl_info, ctrl_fifo, ctrl_fsz, ctrl_word);
++	struct ugg_smd_chan ctrl_ch, wlan_ch;
++	if (ctrl_info != 0 && ctrl_fifo != 0 && ctrl_fsz >= 256u &&
++	    ugg_smd_open_chan(&ctrl_ch, "WCNSS_CTRL", ctrl_info, ctrl_fifo, ctrl_fsz, ctrl_word)) {
++		if (ugg_wcnss_ctrl_setup(&ctrl_ch) && wlan_info != 0 && wlan_fifo != 0 && wlan_fsz >= 256u) {
++			if (ugg_smd_open_chan(&wlan_ch, "WLAN_CTRL", wlan_info, wlan_fifo, wlan_fsz, wlan_word)) {
++				ugg_wlan_ctrl_start(&wlan_ch);
++			}
++		}
 +	}
 +}
 +

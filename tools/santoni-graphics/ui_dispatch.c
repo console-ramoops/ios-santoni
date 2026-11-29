@@ -14,7 +14,7 @@ void sgfx_ui_trace_slot(unsigned slot,const char *name)
 {
     static uint64_t seen[17];
     static unsigned printed;
-    if(slot>=1036u || printed>=50u)return;
+    if(slot>=1036u || printed>=120u)return;
     uint64_t mask=1ull<<(slot&63u);
     if(seen[slot>>6]&mask)return;
     seen[slot>>6]|=mask;
@@ -94,6 +94,7 @@ GLboolean sgfx_ui_TestObjectAPPLE(void *context,GLenum object,GLuint name)
 {(void)object;(void)name;return sgfx_ui_bind(context) && sgfx_ui_context_flush(context)?GL_TRUE:GL_FALSE;}
 void sgfx_ui_BindTexture(void *context,GLenum target,GLuint name)
 {
+    sgfx_ui_trace_slot(5,"glBindTexture");
     if(!sgfx_ui_bind(context))return;
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);
     if(target==GL_TEXTURE_2D || target==GL_TEXTURE_RECTANGLE) {
@@ -145,11 +146,15 @@ void sgfx_ui_FramebufferTexture2DEXT(void *context,GLenum target,GLenum attachme
     glFramebufferTexture2D(target,attachment,textarget,texture,level);
 }
 void sgfx_ui_BindFramebufferEXT(void *context,GLenum target,GLuint name)
-{if(sgfx_ui_bind(context))glBindFramebuffer(target,name);}
+{
+    sgfx_ui_trace_slot(672,"glBindFramebufferEXT");
+    if(sgfx_ui_bind(context))glBindFramebuffer(target,name);
+}
 void sgfx_ui_DeleteFramebuffersEXT(void *context,GLsizei count,const GLuint *names)
 {if(sgfx_ui_bind(context))glDeleteFramebuffers(count,names);}
 void sgfx_ui_ShaderSourceARB(void *context,GLhandleARB object,GLsizei count,const GLcharARB **text,const GLint *length)
 {
+    sgfx_ui_trace_slot(595,"glShaderSourceARB");
     GLuint name;if(!handle(context,object,&name))return;
     if(count<0 || count>64 || (count && !text)) {sgfx_ui_unsupported(context,595);return;}
     struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);if(!m)return;
@@ -160,6 +165,8 @@ void sgfx_ui_ShaderSourceARB(void *context,GLhandleARB object,GLsizei count,cons
     for(unsigned i=0;i<SGFX_UI_SHADERS;i++)if(shaders[i].name==name) {index=i;break;}
     if(index==SGFX_UI_SHADERS)for(unsigned i=0;i<SGFX_UI_SHADERS;i++)if(!shaders[i].name || !glIsShader(shaders[i].name)) {index=i;break;}
     if(index==SGFX_UI_SHADERS) {sgfx_ui_mesa_meta_unlock(m);free(source);sgfx_ui_unsupported(context,595);return;}
+    static unsigned sh_seen;
+    if(++sh_seen<=4) {fprintf(stderr,"UGG GL SHADER #%u shader=%u rect='%s' head=%.120s\n",sh_seen,name,sampler,source);(void)fflush(stderr);}
     const GLchar *part=source;glShaderSource(name,1,&part,NULL);free(source);
     shaders[index].name=name;memcpy(shaders[index].sampler,sampler,sizeof(sampler));
     sgfx_ui_mesa_meta_unlock(m);
@@ -283,9 +290,19 @@ const GLubyte *sgfx_ui_GetString(void *context,GLenum name)
     return glGetString(name);
 }
 GLenum sgfx_ui_GetError(void *context)
-{return sgfx_ui_bind(context)?glGetError():GL_INVALID_OPERATION;}
+{
+    sgfx_ui_trace_slot(102,"glGetError");
+    if(!sgfx_ui_bind(context))return GL_INVALID_OPERATION;
+    GLenum err=glGetError();
+    if(err!=GL_NO_ERROR) {
+        static unsigned err_seen;
+        if(++err_seen<=12) {fprintf(stderr,"UGG EAGL: glGetError #%u -> 0x%x\n",err_seen,(unsigned)err);(void)fflush(stderr);}
+    }
+    return err;
+}
 void sgfx_ui_GetIntegerv(void *context,GLenum pname,GLint *out)
 {
+    sgfx_ui_trace_slot(104,"glGetIntegerv");
     if(!out || !sgfx_ui_bind(context))return;
     if(pname==GL_TEXTURE_BINDING_2D || pname==GL_TEXTURE_BINDING_RECTANGLE) {
         struct sgfx_ui_mesa *m=sgfx_ui_context_backend(context);int u=unit(context);if(!m || u<0)return;
