@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,940 @@
+@@ -0,0 +1,959 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -469,12 +469,22 @@ new file mode 100644
 +{
 +	uint32_t total = hlen + dlen;
 +	uint32_t shdr[5] = { total, 0u, 0u, 0u, 0u };
-+	for (unsigned w = 0; w < 200; w++) {
++	bool space = false;
++	for (unsigned w = 0; w < 1000; w++) {
 +		uint32_t th = w_rd32(ch->txinfo, ch->head_off);
 +		uint32_t tt = w_rd32(ch->txinfo, ch->tail_off);
 +		uint32_t used = (th >= tt) ? (th - tt) : (ch->half_fifo - tt + th);
-+		if (ch->half_fifo - used > 20u + total + 4u) break;
-+		ugg_wcnss_sleep_ms(10);
++		if (ch->half_fifo - used > 20u + total + 4u) {
++			space = true;
++			break;
++		}
++		ugg_wcnss_sleep_ms(5);
++	}
++	if (!space) {
++		uint32_t th = w_rd32(ch->txinfo, ch->head_off);
++		uint32_t tt = w_rd32(ch->txinfo, ch->tail_off);
++		printf("UGG WCNSS: %s tx full (th=%u tt=%u len=%u)\n", ch->name, th, tt, total);
++		return false;
 +	}
 +	uint32_t head = w_rd32(ch->txinfo, ch->head_off);
 +	ugg_smd_write_ring(ch->txfifo, ch->half_fifo, &head, shdr, sizeof(shdr));
@@ -569,28 +579,37 @@ new file mode 100644
 +			memcpy(nhdr + 8, &frag, 2);
 +			memcpy(nhdr + 10, &is_last, 2);
 +			memcpy(nhdr + 12, &chunk, 4);
-+			ugg_smd_send_pkt(ch, nhdr, sizeof(nhdr), p, chunk);
-+			uint32_t r = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 2000);
-+			if (r >= 9u) {
-+				last_status = pbuf[8];
-+			} else {
-+				printf("UGG WCNSS: NV_DOWNLOAD frag=%u rsp timeout (r=%u)\n", frag, r);
++			if (!ugg_smd_send_pkt(ch, nhdr, sizeof(nhdr), p, chunk)) {
++				printf("UGG WCNSS: NV_DOWNLOAD tx failed frag=%u\n", frag);
 +				break;
 +			}
 +			p += chunk;
 +			rem -= chunk;
 +			frag++;
 +		}
-+		nv_ok = (rem == 0);
++		if (rem == 0) {
++			uint32_t r = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 5000);
++			if (r >= 9u) {
++				uint32_t dt = 0, dl = 0;
++				memcpy(&dt, pbuf + 0, 4);
++				memcpy(&dl, pbuf + 4, 4);
++				last_status = pbuf[8];
++				printf("UGG WCNSS: NV_DOWNLOAD_RSP len=%u type=0x%08x hdrlen=%u status=%u\n",
++				    r, dt, dl, last_status);
++				nv_ok = (dt == 0x01000003u);
++			} else {
++				printf("UGG WCNSS: NV_DOWNLOAD rsp timeout (r=%u tx h=%u t=%u rx h=%u t=%u)\n",
++				    r, w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++				    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off));
++			}
++		}
 +		printf("UGG WCNSS: NV_DOWNLOAD %s (%u B in %u frags, status=%u)\n",
 +		    nv_ok ? "OK" : "FAILED", nv_len, frag, last_status);
-+		if (nv_ok) {
-+			uint32_t cbc = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 500);
-+			if (cbc >= 8u) {
-+				uint32_t ct = 0;
-+				memcpy(&ct, pbuf, 4);
-+				printf("UGG WCNSS: post-NV ctrl msg len=%u type=0x%08x\n", cbc, ct);
-+			}
++		if (nv_ok && last_status == 2u) {
++			uint32_t cbc = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 5000);
++			uint32_t ct = 0;
++			if (cbc >= 8u) memcpy(&ct, pbuf, 4);
++			printf("UGG WCNSS: CBC msg len=%u type=0x%08x\n", cbc, ct);
 +		}
 +	}
 +	kfree_data(nv, 65536u);

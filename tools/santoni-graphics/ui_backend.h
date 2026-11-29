@@ -7,8 +7,10 @@
 /* A bounded userspace texture-unit shadow, never a hardware register count. */
 #define SGFX_UI_UNITS 64u
 #define SGFX_UI_SHADERS 256u
-struct sgfx_ui_shader_record {uint32_t name;char sampler[SGFX_UI_SHADER_NAME];};
-struct sgfx_ui_program_record {uint32_t name;int32_t scale,sampler;};
+struct sgfx_ui_shader_record {uint32_t name;char sampler[SGFX_UI_SHADER_NAME];
+    unsigned rect_count;char rect_samplers[SGFX_UI_RECT_SAMPLERS][SGFX_UI_SHADER_NAME];};
+struct sgfx_ui_program_record {uint32_t name;int32_t scale,sampler;
+    unsigned rect_count;int32_t scales[SGFX_UI_RECT_SAMPLERS],samplers[SGFX_UI_RECT_SAMPLERS];};
 struct sgfx_ui_mesa_group {
     pthread_mutex_t lock;
     uint32_t references;

@@ -119,19 +119,27 @@ unsigned sgfx_ui_context_api(struct sgfx_ui_context *c)
 bool sgfx_ui_context_bind(struct sgfx_ui_context *c)
 {
     pthread_mutex_lock(&registry);bool ok=false;
-    if(c && (!known(c) || !c->live || c->report.first_failure || c->group->first_failure ||
-        (c->owned && !pthread_equal(c->owner,pthread_self()))))goto done;
-    if(current==c) {ok=true;goto done;}
+    if(c && (!known(c) || !c->live || c->report.first_failure || c->group->first_failure))goto done;
+    if(current==c && (!c || (c->owned && pthread_equal(c->owner,pthread_self())))) {ok=true;goto done;}
     struct sgfx_ui_context *old=current;
-    if(old && !old->report.first_failure && !old->group->first_failure && !flush(old))goto done;
+    bool old_mine=old && old->live && old->owned && pthread_equal(old->owner,pthread_self());
+    if(old_mine && !old->report.first_failure && !old->group->first_failure && !flush(old))goto done;
     if(c) {
+        bool migrated=c->owned && !pthread_equal(c->owner,pthread_self());
         if(!c->backend.current(c->backend.context,true)) {
             failure(c,SGFX_UI_BIND,0);
-            if(old && !old->backend.current(old->backend.context,true))failure(old,SGFX_UI_BIND,0);
+            if(old_mine && old!=c && !old->backend.current(old->backend.context,true))failure(old,SGFX_UI_BIND,0);
             goto done;
         }
-    } else if(old && !old->backend.current(old->backend.context,false)) {failure(old,SGFX_UI_BIND,0);goto done;}
-    if(old)old->owned=false;
+        if(migrated) {
+            static unsigned mig_seen;
+            if(++mig_seen<=8) {
+                fprintf(stderr,"UGG EAGL: context migrate #%u ctx=%p\n",mig_seen,(void *)c);
+                (void)fflush(stderr);
+            }
+        }
+    } else if(old_mine && !old->backend.current(old->backend.context,false)) {failure(old,SGFX_UI_BIND,0);goto done;}
+    if(old_mine && old!=c)old->owned=false;
     current=c;
     if(c) {c->owned=true;c->owner=pthread_self();}
     ok=true;
