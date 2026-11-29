@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,528 @@
+@@ -0,0 +1,785 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -293,45 +293,296 @@ new file mode 100644
 +	return err;
 +}
 +
++/* Qualcomm MSM8940 SMEM ($TOC + legacy) & SMD (edge 6 = APPS<->WCNSS) */
++#define UGG_APCS_IPC_PA         0x0b011000u
++#define UGG_WCNSS_IPC_BIT       17u             /* DTB /soc/smd/wcnss qcom,ipc = 0x11 */
++#define UGG_SMD_EDGE_WCNSS      6u              /* DTB qcom,smd-edge = 6 */
++#define UGG_SMEM_HOST_APPS      0u
++#define UGG_SMEM_HOST_WCNSS     4u              /* DTB qcom,remote-pid = 4 */
++#define UGG_SMEM_HOST_GLOBAL    0xfffeu
++#define UGG_SMEM_TOC_OFF        0xd0u
++#define UGG_SMEM_PTABLE_OFF     (UGG_SMEM_SIZE - 0x1000u)
++#define UGG_SMEM_PTABLE_MAGIC   0x434f5424u     /* "$TOC" */
++#define UGG_SMEM_PART_MAGIC     0x54525024u     /* "$PRT" */
++#define UGG_SMEM_PRIV_CANARY    0xa5a5u
++
++static vm_offset_t ugg_smem_va;
++static vm_offset_t ugg_ipc_va;
++
++static inline uint32_t
++w_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb ish" ::: "memory");
++	return v;
++}
++
++static inline void
++w_wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dmb ish" ::: "memory");
++}
++
++static vm_offset_t
++ugg_smem_find_in_part(vm_offset_t sm, uint32_t part_off, uint32_t part_sz,
++    uint16_t want_h0, uint16_t want_h1, uint32_t item, uint32_t *out_sz)
++{
++	if (part_off == 0 || part_sz < 64u || (uint64_t)part_off + part_sz > UGG_SMEM_SIZE) {
++		return 0;
++	}
++	vm_offset_t p = sm + part_off;
++	if (w_rd32(p, 0) != UGG_SMEM_PART_MAGIC) {
++		return 0;
++	}
++	uint32_t hosts = w_rd32(p, 4);
++	uint16_t h0 = (uint16_t)(hosts & 0xffffu);
++	uint16_t h1 = (uint16_t)(hosts >> 16);
++	if (!((h0 == want_h0 && h1 == want_h1) || (h0 == want_h1 && h1 == want_h0))) {
++		return 0;
++	}
++	uint32_t psz = w_rd32(p, 8);
++	uint32_t fre = w_rd32(p, 12);
++	if (psz != part_sz || fre > psz) {
++		return 0;
++	}
++	uint32_t off = 32u;
++	while (off + 16u <= fre && off + 16u <= psz) {
++		uint32_t w0 = w_rd32(p, off);
++		uint16_t canary = (uint16_t)(w0 & 0xffffu);
++		uint16_t id = (uint16_t)(w0 >> 16);
++		if (canary != UGG_SMEM_PRIV_CANARY) {
++			break;
++		}
++		uint32_t sz = w_rd32(p, off + 4);
++		uint32_t pad = w_rd32(p, off + 8);
++		uint16_t pdata = (uint16_t)(pad & 0xffffu);
++		uint16_t phdr = (uint16_t)(pad >> 16);
++		if (id == item && sz >= pdata && off + 16u + phdr + sz <= psz) {
++			if (out_sz != NULL) *out_sz = sz - pdata;
++			return p + off + 16u + phdr;
++		}
++		if (16u + phdr + sz == 0) break;
++		off += 16u + phdr + sz;
++	}
++	return 0;
++}
++
++static vm_offset_t
++ugg_smem_get(uint32_t item, uint32_t *out_sz)
++{
++	if (ugg_smem_va == 0) return 0;
++	vm_offset_t pt = ugg_smem_va + UGG_SMEM_PTABLE_OFF;
++	if (w_rd32(pt, 0) == UGG_SMEM_PTABLE_MAGIC) {
++		uint32_t n = w_rd32(pt, 8);
++		if (n > 32u) n = 32u;
++		/* 1. Try APPS<->WCNSS private partition (0, 4) first, then global (0xfffe, 0xfffe) */
++		for (int pass = 0; pass < 2; pass++) {
++			uint16_t wh0 = (pass == 0) ? UGG_SMEM_HOST_APPS : UGG_SMEM_HOST_GLOBAL;
++			uint16_t wh1 = (pass == 0) ? UGG_SMEM_HOST_WCNSS : UGG_SMEM_HOST_GLOBAL;
++			for (uint32_t i = 0; i < n; i++) {
++				vm_offset_t e = pt + 32u + 48u * i;
++				uint32_t off = w_rd32(e, 0);
++				uint32_t sz = w_rd32(e, 4);
++				vm_offset_t hit = ugg_smem_find_in_part(ugg_smem_va, off, sz, wh0, wh1, item, out_sz);
++				if (hit != 0) return hit;
++			}
++		}
++	}
++	/* 2. Fallback to legacy global TOC at +0xd0 */
++	if (item < 512u) {
++		vm_offset_t te = ugg_smem_va + UGG_SMEM_TOC_OFF + 16u * item;
++		uint32_t alloc = w_rd32(te, 0);
++		uint32_t off = w_rd32(te, 4);
++		uint32_t sz = w_rd32(te, 8);
++		uint32_t aux = w_rd32(te, 12) & ~3u;
++		if (alloc && sz && (aux == 0 || aux == UGG_SMEM_PA) &&
++		    (uint64_t)off + sz <= UGG_SMEM_SIZE) {
++			if (out_sz != NULL) *out_sz = sz;
++			return ugg_smem_va + off;
++		}
++	}
++	return 0;
++}
++
++static void
++ugg_wcnss_ring_doorbell(void)
++{
++	if (ugg_ipc_va != 0) {
++		w_wr32(ugg_ipc_va, 0x08u, 1u << UGG_WCNSS_IPC_BIT);
++	}
++}
++
++static void
++ugg_smd_write_ring(vm_offset_t fifo, uint32_t fsz, uint32_t *head, const void *src, uint32_t len)
++{
++	const uint8_t *p = (const uint8_t *)src;
++	uint32_t h = *head;
++	for (uint32_t i = 0; i < len; i++) {
++		*(volatile uint8_t *)(fifo + h) = p[i];
++		if (++h >= fsz) h = 0;
++	}
++	__asm__ volatile("dmb ish" ::: "memory");
++	*head = h;
++}
++
++static void
++ugg_smd_read_ring(vm_offset_t fifo, uint32_t fsz, uint32_t *tail, void *dst, uint32_t len)
++{
++	uint8_t *p = (uint8_t *)dst;
++	uint32_t t = *tail;
++	for (uint32_t i = 0; i < len; i++) {
++		p[i] = *(volatile uint8_t *)(fifo + t);
++		if (++t >= fsz) t = 0;
++	}
++	__asm__ volatile("dmb ish" ::: "memory");
++	*tail = t;
++}
++
++static void
++ugg_smd_wcnss_ctrl_handshake(vm_offset_t info, vm_offset_t fifo, uint32_t fsz, bool word_info)
++{
++	uint32_t half = word_info ? 44u : 20u;
++	uint32_t tail_off = word_info ? 36u : 12u;
++	uint32_t head_off = word_info ? 40u : 16u;
++	vm_offset_t txinfo = info;
++	vm_offset_t rxinfo = info + half;
++	uint32_t half_fifo = fsz / 2u;
++	vm_offset_t txfifo = fifo;
++	vm_offset_t rxfifo = fifo + half_fifo;
++
++	printf("UGG WCNSS: WCNSS_CTRL info=0x%lx fifo=0x%lx half_fifo=%u word=%u tx_st=%u rx_st=%u\n",
++	    (unsigned long)info, (unsigned long)fifo, half_fifo, word_info ? 1u : 0u,
++	    w_rd32(txinfo, 0), w_rd32(rxinfo, 0));
++
++	/* Open TX side (SMD_OPENING -> SMD_OPENED) */
++	w_wr32(txinfo, tail_off, 0);
++	w_wr32(txinfo, head_off, 0);
++	w_wr32(txinfo, 0, 1u); /* SMD_OPENING */
++	for (uint32_t f = 0; f < 8u; f++) {
++		uint32_t val = (f == 0 || f == 1 || f == 2 || f == 6) ? 1u : 0u; /* DSR,CTS,CD,fSTATE */
++		if (word_info) w_wr32(txinfo, 4u + 4u * f, val);
++		else *(volatile uint8_t *)(txinfo + 4u + f) = (uint8_t)val;
++	}
++	ugg_wcnss_ring_doorbell();
++
++	uint32_t rx_st = 0;
++	for (unsigned ms = 0; ms < 2000; ms += 10) {
++		rx_st = w_rd32(rxinfo, 0);
++		if (rx_st == 1u || rx_st == 2u) {
++			break;
++		}
++		ugg_wcnss_sleep_ms(10);
++	}
++	w_wr32(txinfo, 0, 2u); /* SMD_OPENED */
++	if (word_info) w_wr32(txinfo, 4u + 4u * 6u, 1u);
++	else *(volatile uint8_t *)(txinfo + 4u + 6u) = 1u;
++	ugg_wcnss_ring_doorbell();
++	printf("UGG WCNSS: WCNSS_CTRL open handshake tx_st=%u rx_st=%u\n",
++	    w_rd32(txinfo, 0), w_rd32(rxinfo, 0));
++
++	/* Send WCNSS_CTRL_VERSION_REQ: msg_type=0x01000001, msg_len=8 (SMD packet hdr 20B + 8B) */
++	uint32_t smd_hdr[5] = { 8u, 0u, 0u, 0u, 0u };
++	uint32_t ver_req[2] = { 0x01000001u, 8u };
++	uint32_t head = w_rd32(txinfo, head_off);
++	ugg_smd_write_ring(txfifo, half_fifo, &head, smd_hdr, sizeof(smd_hdr));
++	ugg_smd_write_ring(txfifo, half_fifo, &head, ver_req, sizeof(ver_req));
++	w_wr32(txinfo, head_off, head);
++	if (word_info) w_wr32(txinfo, 4u + 4u * 4u, 1u); /* fHEAD */
++	else *(volatile uint8_t *)(txinfo + 4u + 4u) = 1u;
++	ugg_wcnss_ring_doorbell();
++
++	/* Poll RX FIFO for up to 3s for WCNSS_CTRL_VERSION_RSP */
++	for (unsigned ms = 0; ms < 3000; ms += 20) {
++		uint32_t rhead = w_rd32(rxinfo, head_off);
++		uint32_t rtail = w_rd32(rxinfo, tail_off);
++		uint32_t avail = (rhead >= rtail) ? (rhead - rtail) : (half_fifo - rtail + rhead);
++		if (avail >= 20u) {
++			uint32_t rhdr[5];
++			ugg_smd_read_ring(rxfifo, half_fifo, &rtail, rhdr, sizeof(rhdr));
++			uint32_t plen = rhdr[0];
++			uint8_t pbuf[64];
++			uint32_t to_read = (plen < sizeof(pbuf)) ? plen : sizeof(pbuf);
++			if (avail >= 20u + plen && plen > 0) {
++				ugg_smd_read_ring(rxfifo, half_fifo, &rtail, pbuf, to_read);
++				/* skip remainder if > 64 */
++				for (uint32_t k = to_read; k < plen; k++) {
++					if (++rtail >= half_fifo) rtail = 0;
++				}
++				w_wr32(rxinfo, tail_off, rtail);
++				ugg_wcnss_ring_doorbell();
++				uint32_t rtype = 0, rlen = 0;
++				if (to_read >= 8u) {
++					memcpy(&rtype, pbuf, 4);
++					memcpy(&rlen, pbuf + 4, 4);
++				}
++				printf("UGG WCNSS: VERSION_RSP len=%u type=0x%08x hdrlen=%u ver=%u.%u.%u.%u!\n",
++				    plen, rtype, rlen,
++				    (to_read > 8) ? pbuf[8] : 0u,
++				    (to_read > 9) ? pbuf[9] : 0u,
++				    (to_read > 10) ? pbuf[10] : 0u,
++				    (to_read > 11) ? pbuf[11] : 0u);
++				return;
++			}
++		}
++		ugg_wcnss_sleep_ms(20);
++	}
++	printf("UGG WCNSS: WCNSS_CTRL rx timeout (rhead=%u rtail=%u rx_st=%u)\n",
++	    w_rd32(rxinfo, head_off), w_rd32(rxinfo, tail_off), w_rd32(rxinfo, 0));
++}
++
 +static void
 +ugg_scan_smem_smd(void)
 +{
-+	vm_offset_t smem = ml_io_map(UGG_SMEM_PA, UGG_SMEM_SIZE);
-+	if (smem == 0) {
-+		printf("UGG WCNSS: SMEM map failed\n");
++	if (ugg_smem_va == 0) {
++		printf("UGG WCNSS: SMEM not mapped\n");
 +		return;
 +	}
-+	uint32_t h0 = *(volatile uint32_t *)(smem + 0);
-+	uint32_t h1 = *(volatile uint32_t *)(smem + 4);
-+	uint32_t h2 = *(volatile uint32_t *)(smem + 8);
-+	printf("UGG WCNSS: SMEM@0x%x hdr=[0x%08x 0x%08x 0x%08x]\n",
-+	    UGG_SMEM_PA, h0, h1, h2);
++	vm_offset_t pt = ugg_smem_va + UGG_SMEM_PTABLE_OFF;
++	printf("UGG WCNSS: SMEM@0x%x ptable=0x%08x n=%u\n",
++	    UGG_SMEM_PA, w_rd32(pt, 0), w_rd32(pt, 8));
 +
-+	/* Search SMEM for live WCNSS SMD channel names */
-+	static const char *const needles[] = { "WCNSS_CTRL", "WLAN_CTRL", "APPS_RIVA_DATA" };
-+	for (unsigned k = 0; k < 3; k++) {
-+		const char *s = needles[k];
-+		size_t slen = strlen(s);
-+		int found_off = -1;
-+		for (uint32_t off = 0; off + slen < UGG_SMEM_SIZE; off += 4u) {
-+			if (*(volatile uint8_t *)(smem + off) != (uint8_t)s[0]) {
-+				continue;
-+			}
-+			bool match = true;
-+			for (size_t j = 1; j < slen; j++) {
-+				if (*(volatile uint8_t *)(smem + off + j) != (uint8_t)s[j]) {
-+					match = false;
-+					break;
++	static const struct { uint32_t alloc, info, fifo; bool word; } tbls[2] = {
++		{ 13u,  14u,  338u, false },
++		{ 266u, 138u, 202u, true  },
++	};
++	vm_offset_t ctrl_info = 0, ctrl_fifo = 0;
++	uint32_t ctrl_fsz = 0;
++	bool ctrl_word = false;
++	unsigned found_wcnss = 0;
++
++	for (unsigned t = 0; t < 2; t++) {
++		uint32_t asz = 0;
++		vm_offset_t a = ugg_smem_get(tbls[t].alloc, &asz);
++		if (a == 0 || asz < 32u) continue;
++		uint32_t nent = asz / 32u;
++		if (nent > 64u) nent = 64u;
++		for (uint32_t i = 0; i < nent; i++) {
++			vm_offset_t e = a + 32u * i;
++			char name[21];
++			for (int c = 0; c < 20; c++) name[c] = (char)*(volatile uint8_t *)(e + c);
++			name[20] = '\0';
++			if (name[0] == '\0') continue;
++			uint32_t cid = w_rd32(e, 20);
++			uint32_t flags = w_rd32(e, 24);
++			uint32_t edge = flags & 0xffu;
++			if (edge == UGG_SMD_EDGE_WCNSS) {
++				found_wcnss++;
++				printf("UGG WCNSS: SMD edge=6 tbl=%u ch='%s' cid=%u flags=0x%08x\n",
++				    t, name, cid, flags);
++				if (strcmp(name, "WCNSS_CTRL") == 0 && ctrl_info == 0) {
++					uint32_t isz = 0, fsz = 0;
++					ctrl_info = ugg_smem_get(tbls[t].info + cid, &isz);
++					ctrl_fifo = ugg_smem_get(tbls[t].fifo + cid, &fsz);
++					ctrl_fsz = fsz;
++					ctrl_word = tbls[t].word;
 +				}
 +			}
-+			if (match) {
-+				found_off = (int)off;
-+				break;
-+			}
 +		}
-+		printf("UGG WCNSS: SMEM scan '%s' -> %s (off=0x%x)\n",
-+		    s, found_off >= 0 ? "FOUND" : "not found",
-+		    found_off >= 0 ? (unsigned)found_off : 0u);
++	}
++	printf("UGG WCNSS: total edge-6 SMD channels found=%u\n", found_wcnss);
++	if (ctrl_info != 0 && ctrl_fifo != 0 && ctrl_fsz >= 256u) {
++		ugg_smd_wcnss_ctrl_handshake(ctrl_info, ctrl_fifo, ctrl_fsz, ctrl_word);
 +	}
 +}
 +
@@ -354,6 +605,12 @@ new file mode 100644
 +		printf("UGG WCNSS: invalid MDT pa 0x%llx\n", (unsigned long long)mdt_pa);
 +		return;
 +	}
++
++	/* Map SMEM (0x86300000) & APCS IPC (0x0b011000) early before 7 MiB fw_va */
++	ugg_smem_va = ml_io_map(UGG_SMEM_PA, UGG_SMEM_SIZE);
++	ugg_ipc_va = ml_io_map(UGG_APCS_IPC_PA, 0x1000u);
++	printf("UGG WCNSS: mapped SMEM=0x%lx IPC=0x%lx\n",
++	    (unsigned long)ugg_smem_va, (unsigned long)ugg_ipc_va);
 +
 +	/* Wait for emmcroot0 to mount (rootvnode != NULLVP) before any vnode_open */
 +	for (unsigned sec = 0; sec < 45 && rootvnode == NULLVP; sec++) {
@@ -501,8 +758,8 @@ new file mode 100644
 +		return;
 +	}
 +
-+	/* Step 5: Wait 1.5s for Pronto ARM9 boot and inspect PMU + SMEM/SMD */
-+	ugg_wcnss_sleep_ms(1500);
++	/* Step 5: Wait 3s for Pronto ARM9 boot and inspect PMU + SMEM/SMD */
++	ugg_wcnss_sleep_ms(3000);
 +	vm_offset_t p = ml_io_map(UGG_PRONTO_PA, UGG_PRONTO_SIZE);
 +	if (p != 0) {
 +		printf("UGG WCNSS: Pronto post-boot +0x00=0x%08x +0x04=0x%08x +0x08=0x%08x +0x0c=0x%08x\n",
