@@ -4,15 +4,25 @@
 static bool format_supported(uint32_t fmt)
 {
     return fmt==SGFX_UI_BGRA || fmt==SGFX_UI_WRAPPED ||
-        fmt==SGFX_UI_B3A8 || fmt==SGFX_UI_W30R;
+        fmt==SGFX_UI_B3A8 || fmt==SGFX_UI_W30R ||
+        fmt==SGFX_UI_A008 || fmt==SGFX_UI_LA08 || fmt==SGFX_UI_RGHA;
+}
+static size_t format_bpe(uint32_t fmt)
+{
+    if(fmt==SGFX_UI_A008)return 1u;
+    if(fmt==SGFX_UI_LA08)return 2u;
+    if(fmt==SGFX_UI_RGHA)return 8u;
+    return 4u;
 }
 bool sgfx_ui_surface_valid(const struct sgfx_ui_surface *s,size_t *packed_bytes)
 {
     if(!s || !packed_bytes || !s->base || !s->width || !s->height ||
-        !format_supported(s->format) || s->width>4096 || s->height>4096 ||
-        s->stride<s->width*4u || (s->stride&3u) || s->offset>s->allocation_bytes ||
+        !format_supported(s->format) || s->width>4096 || s->height>4096)return false;
+    size_t bpe=format_bpe(s->format);
+    size_t row_bytes=(size_t)s->width*bpe;
+    if(s->stride<row_bytes || s->offset>s->allocation_bytes ||
         s->height>SGFX_UI_MAX_BYTES/s->stride)return false;
-    size_t row_bytes=(size_t)s->width*4u;
+    if(bpe>=4u && (s->stride&3u))return false;
     if(!sgfx_ui_plane_fits(s->offset,s->stride,row_bytes,s->height,s->allocation_bytes) ||
         (uintptr_t)s->base>UINTPTR_MAX-s->allocation_bytes)return false;
     if(s->format==SGFX_UI_B3A8) {
@@ -48,6 +58,20 @@ static void decode_row_to_rgba(const struct sgfx_ui_surface *s,unsigned row,uint
             memcpy(&word,source+(size_t)x*4u,sizeof(word));
             sgfx_ui_b3a8_unpack(word,alpha?alpha[x]:0xffu,dest);
         }
+    } else if(s->format==SGFX_UI_A008) {
+        for(unsigned x=0;x<s->width;x++,source++,dest+=4) {
+            dest[0]=0;dest[1]=0;dest[2]=0;dest[3]=source[0];
+        }
+    } else if(s->format==SGFX_UI_LA08) {
+        for(unsigned x=0;x<s->width;x++,source+=2,dest+=4) {
+            dest[0]=source[0];dest[1]=source[0];dest[2]=source[0];dest[3]=source[1];
+        }
+    } else if(s->format==SGFX_UI_RGHA) {
+        for(unsigned x=0;x<s->width;x++,source+=8,dest+=4) {
+            uint16_t h[4];memcpy(h,source,sizeof(h));
+            dest[0]=sgfx_ui_f16_to_u8(h[0]);dest[1]=sgfx_ui_f16_to_u8(h[1]);
+            dest[2]=sgfx_ui_f16_to_u8(h[2]);dest[3]=sgfx_ui_f16_to_u8(h[3]);
+        }
     } else if(s->format==SGFX_UI_WRAPPED && s->alpha_first) {
         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {
             dest[0]=source[3];dest[1]=source[2];dest[2]=source[1];dest[3]=source[0];
@@ -68,6 +92,16 @@ static void encode_row_from_rgba(const struct sgfx_ui_surface *s,unsigned row,co
             uint32_t word=sgfx_ui_b3a8_pack(source);
             memcpy(dest+(size_t)x*4u,&word,sizeof(word));
             if(alpha)alpha[x]=source[3];
+        }
+    } else if(s->format==SGFX_UI_A008) {
+        for(unsigned x=0;x<s->width;x++,source+=4,dest++)dest[0]=source[3];
+    } else if(s->format==SGFX_UI_LA08) {
+        for(unsigned x=0;x<s->width;x++,source+=4,dest+=2) {dest[0]=source[0];dest[1]=source[3];}
+    } else if(s->format==SGFX_UI_RGHA) {
+        for(unsigned x=0;x<s->width;x++,source+=4,dest+=8) {
+            uint16_t h[4]={sgfx_ui_u8_to_f16(source[0]),sgfx_ui_u8_to_f16(source[1]),
+                sgfx_ui_u8_to_f16(source[2]),sgfx_ui_u8_to_f16(source[3])};
+            memcpy(dest,h,sizeof(h));
         }
     } else if(s->format==SGFX_UI_WRAPPED && s->alpha_first) {
         for(unsigned x=0;x<s->width;x++,source+=4,dest+=4) {

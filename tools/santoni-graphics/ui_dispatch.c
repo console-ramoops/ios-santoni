@@ -3,6 +3,7 @@
 #include "ui_dispatch.h"
 #include "ui_backend.h"
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 bool sgfx_ui_bind(void *context)
@@ -208,10 +209,18 @@ static bool before_draw(void *context)
 }
 static void after_draw(void *context)
 {
-    GLint fbo=0,type=0,name=0;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fbo);if(!fbo)return;
-    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,&type);
-    if(type!=GL_TEXTURE)return;
-    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,&name);
+    GLint fbo=0,type=0,name=0;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&fbo);
+    if(fbo) {
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE,&type);
+        if(type==GL_TEXTURE || type==GL_RENDERBUFFER)
+            glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,&name);
+    }
+    static unsigned draw_seen;
+    if(++draw_seen<=8) {
+        fprintf(stderr,"UGG EAGL: after_draw #%u fbo=%d type=0x%x name=%d\n",draw_seen,(int)fbo,(unsigned)type,(int)name);
+        (void)fflush(stderr);
+    }
+    if(!fbo || type!=GL_TEXTURE)return;
     if(name>0)sgfx_ui_context_dirty(context,(GLuint)name);
 }
 void sgfx_ui_DrawArrays(void *context,GLenum mode,GLint first,GLsizei count)

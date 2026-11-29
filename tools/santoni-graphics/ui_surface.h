@@ -11,6 +11,9 @@
 #define SGFX_UI_BGRA 0x42475241u
 #define SGFX_UI_B3A8 0x62336138u
 #define SGFX_UI_W30R 0x77333072u
+#define SGFX_UI_A008 0x41303038u
+#define SGFX_UI_LA08 0x4c413038u
+#define SGFX_UI_RGHA 0x52476841u
 #define SGFX_UI_MAX_BYTES (16u*1024u*1024u)
 struct sgfx_ui_surface {
     uint8_t *base;
@@ -52,6 +55,29 @@ static inline void sgfx_ui_b3a8_unpack(uint32_t rgb,uint8_t alpha,uint8_t rgba[4
     rgba[1]=sgfx_ui_xr10_to_u8((rgb>>10)&1023u);
     rgba[2]=sgfx_ui_xr10_to_u8(rgb&1023u);
     rgba[3]=alpha;
+}
+static inline uint8_t sgfx_ui_f16_to_u8(uint16_t h)
+{
+    uint32_t sign=(h>>15)&1u,exp=(h>>10)&31u,mant=h&1023u;
+    if(sign || exp==0)return 0u;
+    if(exp>=15u)return 255u;
+    /* value = (1 + mant/1024) * 2^(exp-15), scale by 255 */
+    uint32_t shift=15u-exp;
+    uint32_t num=((1024u+mant)*255u)+(1u<<(shift+9u));
+    uint32_t v=num>>(shift+10u);
+    return (uint8_t)(v>255u?255u:v);
+}
+static inline uint16_t sgfx_ui_u8_to_f16(uint8_t v)
+{
+    if(v==0)return 0u;
+    if(v==255u)return 0x3c00u; /* 1.0 */
+    /* Approximate v/255 in IEEE-754 float16 */
+    float f=(float)v*(1.0f/255.0f);
+    uint32_t u=0;
+    __builtin_memcpy(&u,&f,sizeof(u));
+    uint32_t exp=((u>>23)&0xffu);
+    if(exp<=112u)return 0u;
+    return (uint16_t)(((exp-112u)<<10)|((u>>13)&0x3ffu));
 }
 static inline bool sgfx_ui_plane_fits(size_t offset,size_t stride,size_t row_bytes,
     size_t height,size_t length)

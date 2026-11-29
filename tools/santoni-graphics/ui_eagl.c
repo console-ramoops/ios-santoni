@@ -61,8 +61,9 @@ static bool lock_surface(void *opaque,bool write,struct sgfx_ui_surface *out,uin
         };
         return true;
     }
-    size_t stride=IOSurfaceGetBytesPerRow(surface);
-    if(stride>UINT32_MAX || planes>1 || IOSurfaceGetBytesPerElement(surface)!=4)return true;
+    size_t stride=IOSurfaceGetBytesPerRow(surface),bpe=IOSurfaceGetBytesPerElement(surface);
+    size_t want_bpe=(fmt==SGFX_UI_A008)?1u:(fmt==SGFX_UI_LA08)?2u:(fmt==SGFX_UI_RGHA)?8u:4u;
+    if(stride>UINT32_MAX || planes>1 || bpe!=want_bpe)return true;
     *out=(struct sgfx_ui_surface){
         .base=base,.allocation_bytes=alloc,.offset=0,
         .width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)stride,
@@ -247,6 +248,13 @@ static unsigned long get_parameter(id self,SEL command,uint32_t name,int32_t *va
 }
 static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsigned long target,bool inverted)
 {
+    static unsigned att_seen;
+    if(++att_seen<=10) {
+        fprintf(stderr,"UGG EAGL: attach_surface #%u target=0x%lx %zux%zu fmt=0x%08x bpe=%zu inv=%d\n",
+            att_seen,target,surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,
+            surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u,surface?IOSurfaceGetBytesPerElement(surface):0,(int)inverted);
+        (void)fflush(stderr);
+    }
     if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE))return false;
     GLint texture=0;sgfx_ui_target(c,(GLenum)target);glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
     GLenum err=glGetError();
@@ -268,9 +276,13 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
     if(!c)return ((bool (*)(id,SEL,IOSurfaceRef,unsigned long,unsigned long,uint32_t,uint32_t,
         unsigned long,unsigned long,uint32_t,bool))original_tex)(self,command,surface,target,internal,width,height,format,type,plane,inverted);
+    bool int_ok=(internal==GL_RGBA || internal==GL_RGBA8 || internal==GL_BGRA || internal==GL_RGB ||
+        internal==0x1906 || internal==0x1909 || internal==0x190a || internal==0x881a);
+    bool fmt_ok=(format==GL_RGBA || format==GL_BGRA || format==GL_RGB ||
+        format==0x1906 || format==0x1909 || format==0x190a);
+    bool type_ok=(type==GL_UNSIGNED_BYTE || type==0x140b || type==0x8d61);
     if(!surface || plane || width!=IOSurfaceGetWidth(surface) || height!=IOSurfaceGetHeight(surface) ||
-        (internal!=GL_RGBA && internal!=GL_RGBA8 && internal!=GL_BGRA && internal!=GL_RGB) ||
-        (format!=GL_RGBA && format!=GL_BGRA && format!=GL_RGB) || type!=GL_UNSIGNED_BYTE) {
+        !int_ok || !fmt_ok || !type_ok) {
         static unsigned rej_count;
         if(++rej_count<=12) {
             fprintf(stderr,"UGG EAGL: texImageIOSurface reject #%u target=0x%lx int=0x%lx fmt=0x%lx type=0x%lx plane=%u %ux%u surf_fmt=0x%08x\n",
