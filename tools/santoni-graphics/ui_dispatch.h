@@ -13,6 +13,7 @@ extern void *const sgfx_ui_dispatch[SGFX_UI_SLOTS];
 bool sgfx_ui_bind(void *);
 GLenum sgfx_ui_target(void *,GLenum);
 void sgfx_ui_unsupported(void *,unsigned);
+void sgfx_ui_trace_slot(unsigned,const char *);
 _Noreturn void sgfx_ui_invalid(void *);
 void sgfx_ui_noop(void *);
 void sgfx_ui_DeleteObjectARB(void *,GLhandleARB);

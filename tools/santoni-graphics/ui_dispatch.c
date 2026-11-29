@@ -10,6 +10,18 @@ bool sgfx_ui_bind(void *context)
 {return context && sgfx_ui_context_bind(context);}
 void sgfx_ui_unsupported(void *context,unsigned slot)
 {sgfx_ui_context_fail(context,SGFX_UI_UNSUPPORTED,slot);}
+void sgfx_ui_trace_slot(unsigned slot,const char *name)
+{
+    static uint64_t seen[17];
+    static unsigned printed;
+    if(slot>=1036u || printed>=50u)return;
+    uint64_t mask=1ull<<(slot&63u);
+    if(seen[slot>>6]&mask)return;
+    seen[slot>>6]|=mask;
+    printed++;
+    fprintf(stderr,"UGG GL[%u]: slot=%u %s\n",printed,slot,name);
+    (void)fflush(stderr);
+}
 _Noreturn void sgfx_ui_invalid(void *context)
 {sgfx_ui_unsupported(context,UINT32_MAX);abort();}
 void sgfx_ui_noop(void *context) {(void)context;}
