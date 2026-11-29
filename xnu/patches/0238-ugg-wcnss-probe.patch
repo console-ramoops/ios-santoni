@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,508 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -232,16 +232,21 @@ new file mode 100644
 +static int
 +ugg_read_file_buf(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len)
 +{
-+	vfs_context_t ctx = vfs_context_kernel();
++	vfs_context_t ctx = vfs_context_create(NULL);
++	if (ctx == NULL) {
++		return ENOMEM;
++	}
 +	vnode_t vp = NULLVP;
 +	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
 +	if (err != 0) {
++		vfs_context_rele(ctx);
 +		return err;
 +	}
 +	int resid = 0;
 +	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max_len, 0, UIO_SYSSPACE, 0,
 +	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 +	(void)vnode_close(vp, FREAD, ctx);
++	vfs_context_rele(ctx);
 +	if (err == 0 && out_len != NULL) {
 +		*out_len = max_len - (uint32_t)resid;
 +	}
@@ -251,10 +256,14 @@ new file mode 100644
 +static int
 +ugg_load_segment_file(const char *path, vm_offset_t dst, uint32_t filesz, uint8_t *tmp)
 +{
-+	vfs_context_t ctx = vfs_context_kernel();
++	vfs_context_t ctx = vfs_context_create(NULL);
++	if (ctx == NULL) {
++		return ENOMEM;
++	}
 +	vnode_t vp = NULLVP;
 +	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
 +	if (err != 0) {
++		vfs_context_rele(ctx);
 +		return err;
 +	}
 +	uint32_t done = 0;
@@ -278,6 +287,7 @@ new file mode 100644
 +		done += got;
 +	}
 +	(void)vnode_close(vp, FREAD, ctx);
++	vfs_context_rele(ctx);
 +	return err;
 +}
 +
@@ -354,6 +364,7 @@ new file mode 100644
 +	/* Give launchd mount-phase-1 + sweetlog 15s to settle */
 +	ugg_wcnss_sleep_ms(15000);
 +	printf("UGG WCNSS: rootvnode ready; starting Stage-2 (mode=%d)\n", ugg_wcnss_mode);
++	ugg_wcnss_sleep_ms(6000);
 +
 +	uint32_t mdt_len = 0;
 +	int err = ENOENT;
@@ -378,6 +389,7 @@ new file mode 100644
 +	}
 +	printf("UGG WCNSS: loaded %s (%u B, phnum=%u, pa=0x%llx)\n",
 +	    mdt_path, mdt_len, eh->e_phnum, (unsigned long long)mdt_pa);
++	ugg_wcnss_sleep_ms(6000);
 +
 +	flush_dcache(mdt_va, UGG_MDT_BUF_SIZE, FALSE);
 +	__asm__ volatile("dsb sy" ::: "memory");
