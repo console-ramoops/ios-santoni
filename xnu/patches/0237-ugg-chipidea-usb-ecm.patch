@@ -42,7 +42,7 @@ diff --git a/bsd/dev/ugg_usb.c b/bsd/dev/ugg_usb.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_usb.c
-@@ -0,0 +1,933 @@
+@@ -0,0 +1,934 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) ChipIdea HS-USB OTG device driver.
 + *
@@ -788,9 +788,14 @@ new file mode 100644
 +	uu.tx_busy = false;
 +	uu.rx_armed = false;
 +	lck_mtx_unlock(uu.lock);
++	/* Wait for host port reset (PORTSC.PR bit 8) to finish before clearing URI */
++	for (unsigned i = 0; i < 60 && (reg_rd(uu.ci, CI_PORTSC) & (1u << 8)); i++) {
++		uu_sleep_ms(1);
++	}
++	reg_wr(uu.ci, CI_USBSTS, USBSTS_URI | USBSTS_PCI | USBSTS_SLI);
 +	uu.resets++;
 +	if (uu.resets <= 16) {
-+		printf("UGG USB: bus reset #%llu (PORTSC 0x%08x)\n",
++		printf("UGG USB: bus reset #%llu done (PORTSC 0x%08x)\n",
 +		    uu.resets, reg_rd(uu.ci, CI_PORTSC));
 +	}
 +}
@@ -936,11 +941,7 @@ new file mode 100644
 +	bool ulpi_ok = uu_ulpi_rd(0x04u, &ulpi_fc);
 +	if (ulpi_ok) {
 +		(void)uu_ulpi_rd(0x0au, &ulpi_otg);
-+		/* Ensure OPMODE=00 (Normal), SUSPENDM=1 (awake), clear host pulldowns */
-+		uint8_t new_fc = (uint8_t)((ulpi_fc & ~0x18u) | 0x40u);
-+		if (new_fc != ulpi_fc) {
-+			(void)uu_ulpi_wr(0x04u, new_fc);
-+		}
++		/* Clear host DP/DM pulldowns only; let ChipIdea HW drive ULPI FUNC_CTRL chirp/HS */
 +		if (ulpi_otg & 0x06u) {
 +			(void)uu_ulpi_wr(0x0au, (uint8_t)(ulpi_otg & ~0x06u));
 +		}

@@ -20,14 +20,14 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index f41b75b..d0fef8a 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -5568,6 +5568,33 @@ bad:
+@@ -5568,6 +5568,36 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
 +#if defined(ARM64_BOARD_CONFIG_SANTONI)
 +/* Ported from ios-sweet_k6a (0200): when the Adreno 505 GLES renderer is
-+ * opted in, inject the UI loader into SpringBoard so its CoreImage contexts
-+ * stay on the CPU software renderer instead of hitting NULL Apple OpenGL ES. */
++ * opted in, inject the UI loader into backboardd (EAGL/Mesa GLES bridge)
++ * and SpringBoard (CoreImage CPU software renderer). */
 +static bool
 +ugg_exec_wants_gpu_loader(struct image_params *imgp)
 +{
@@ -45,16 +45,19 @@ index f41b75b..d0fef8a 100644
 +		requested = (mode == 3 && render == 1 && ui == 0 &&
 +		    graphics == 1 && raster == 1 && gles == 1 && renderer == 1);
 +	}
-+	return requested && imgp->ip_strings != NULL &&
-+	    strcmp(imgp->ip_strings + strlen(EXECUTABLE_KEY),
-+	    "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
++	if (!requested || imgp->ip_strings == NULL) {
++		return false;
++	}
++	const char *exe = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	return strcmp(exe, "/usr/libexec/backboardd") == 0 ||
++	    strcmp(exe, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
 +}
 +#endif
 +
  __attribute__((noinline))
  static int
  exec_extract_strings(struct image_params *imgp)
-@@ -5741,6 +5768,25 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5741,6 +5771,25 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -73,7 +76,7 @@ index f41b75b..d0fef8a 100644
 +		}
 +		imgp->ip_argspace -= new_ptr_size;
 +		imgp->ip_envc++;
-+		printf("UGG GPU: SpringBoard starts with CoreImage CPU loader\n");
++		printf("UGG GPU: injecting UI loader into %s\n", imgp->ip_strings + strlen(EXECUTABLE_KEY));
 +	}
 +#endif
 +
