@@ -43,7 +43,7 @@ diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/ugg_wcnss.c
-@@ -0,0 +1,793 @@
+@@ -0,0 +1,800 @@
 +/*
 + * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
 + *
@@ -669,11 +669,17 @@ new file mode 100644
 +		return;
 +	}
 +
-+	/* Load ELF segments in bounded 64 KiB windows (ml_io_map + kmem_free)
-+	 * so we never exhaust kernel io_map VA space alongside SMEM! */
++	/* Load ELF segments via ONE reusable 128 KiB ml_io_map window remapped
++	 * with pmap_remove + pmap_map_bd (zero kmem_free, zero io_map exhaustion!). */
 +	uint8_t *tmp = kalloc_data(UGG_CHUNK_SIZE, Z_WAITOK);
 +	if (tmp == NULL) {
 +		printf("UGG WCNSS: chunk buffer alloc failed\n");
++		return;
++	}
++	vm_offset_t wva = ml_io_map(UGG_WCNSS_FW_PA, 0x20000u);
++	if (wva == 0) {
++		printf("UGG WCNSS: window ml_io_map failed\n");
++		kfree_data(tmp, UGG_CHUNK_SIZE);
 +		return;
 +	}
 +
@@ -693,6 +699,7 @@ new file mode 100644
 +			if (err != 0) {
 +				if (ctx != NULL) vfs_context_rele(ctx);
 +				printf("UGG WCNSS: failed opening %s (err=%d)\n", seg_path, err);
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
 +				kfree_data(tmp, UGG_CHUNK_SIZE);
 +				return;
 +			}
@@ -711,16 +718,18 @@ new file mode 100644
 +				uint32_t pa_base = (seg_pa + done) & ~0xfffu;
 +				uint32_t pa_off = (seg_pa + done) & 0xfffu;
 +				uint32_t map_sz = (pa_off + got + 0xfffu) & ~0xfffu;
-+				vm_offset_t wva = ml_io_map(pa_base, map_sz);
-+				if (wva == 0) { err = ENOMEM; break; }
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				pmap_map_bd(wva, (vm_map_offset_t)pa_base,
++				    (vm_map_offset_t)(pa_base + map_sz),
++				    VM_PROT_READ | VM_PROT_WRITE);
 +				ugg_io_copy_in(wva + pa_off, tmp, got);
-+				kmem_free(kernel_map, wva, map_sz);
 +				done += got;
 +			}
 +			(void)vnode_close(vp, FREAD, ctx);
 +			vfs_context_rele(ctx);
 +			if (err != 0) {
 +				printf("UGG WCNSS: failed loading %s (err=%d)\n", seg_path, err);
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
 +				kfree_data(tmp, UGG_CHUNK_SIZE);
 +				return;
 +			}
@@ -734,19 +743,17 @@ new file mode 100644
 +				uint32_t pa_base = zpos & ~0xfffu;
 +				uint32_t pa_off = zpos & 0xfffu;
 +				uint32_t map_sz = (pa_off + zstep + 0xfffu) & ~0xfffu;
-+				vm_offset_t wva = ml_io_map(pa_base, map_sz);
-+				if (wva == 0) {
-+					printf("UGG WCNSS: zero map failed at 0x%x\n", pa_base);
-+					kfree_data(tmp, UGG_CHUNK_SIZE);
-+					return;
-+				}
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				pmap_map_bd(wva, (vm_map_offset_t)pa_base,
++				    (vm_map_offset_t)(pa_base + map_sz),
++				    VM_PROT_READ | VM_PROT_WRITE);
 +				ugg_io_zero(wva + pa_off, zstep);
-+				kmem_free(kernel_map, wva, map_sz);
 +				zpos += zstep;
 +				zrem -= zstep;
 +			}
 +		}
 +	}
++	pmap_remove(kernel_pmap, wva, wva + 0x20000u);
 +	kfree_data(tmp, UGG_CHUNK_SIZE);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	printf("UGG WCNSS: loaded %u ELF segments into 0x%x (span %u B)\n",
