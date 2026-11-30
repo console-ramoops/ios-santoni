@@ -262,15 +262,27 @@ static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsign
             surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u,surface?IOSurfaceGetBytesPerElement(surface):0,(int)inverted);
         (void)fflush(stderr);
     }
-    if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE))return false;
+    if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE)) {
+        static unsigned bind_fail;
+        if(++bind_fail<=12) {
+            struct sgfx_ui_report rpt={0};
+            if(c)(void)sgfx_ui_context_report(c,&rpt);
+            fprintf(stderr,"UGG EAGL: attach_surface precheck fail #%u target=0x%lx surf=%p ctx_err=%u grp_err=%u frames=%u seq=%u\n",
+                bind_fail,target,(void *)surface,rpt.first_failure,rpt.group_failure,rpt.frames,rpt.sequence);
+            (void)fflush(stderr);
+        }
+        return false;
+    }
     GLint texture=0;sgfx_ui_target(c,(GLenum)target);glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
     GLenum err=glGetError();
     bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach(c,(uint32_t)texture,surface,inverted);
     if(!ok) {
         static unsigned att_fail;
         if(++att_fail<=12) {
-            fprintf(stderr,"UGG EAGL: attach_surface fail #%u tex=%d glerr=0x%x %zux%zu fmt=0x%08x bpe=%zu planes=%zu\n",
-                att_fail,(int)texture,(unsigned)err,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),
+            struct sgfx_ui_report rpt={0};
+            (void)sgfx_ui_context_report(c,&rpt);
+            fprintf(stderr,"UGG EAGL: attach_surface fail #%u tex=%d glerr=0x%x ctx_err=%u grp_err=%u %zux%zu fmt=0x%08x bpe=%zu planes=%zu\n",
+                att_fail,(int)texture,(unsigned)err,rpt.first_failure,rpt.group_failure,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),
                 (unsigned)IOSurfaceGetPixelFormat(surface),IOSurfaceGetBytesPerElement(surface),IOSurfaceGetPlaneCount(surface));
             (void)fflush(stderr);
         }
@@ -284,10 +296,14 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
     if(!c)return ((bool (*)(id,SEL,IOSurfaceRef,unsigned long,unsigned long,uint32_t,uint32_t,
         unsigned long,unsigned long,uint32_t,bool))original_tex)(self,command,surface,target,internal,width,height,format,type,plane,inverted);
     bool int_ok=(internal==GL_RGBA || internal==GL_RGBA8 || internal==GL_BGRA || internal==GL_RGB ||
-        internal==0x1906 || internal==0x1909 || internal==0x190a || internal==0x881a);
+        internal==0x1906 || internal==0x1909 || internal==0x190a || internal==0x881a ||
+        internal==0x8051 || internal==0x8059 || internal==0x8229 || internal==0x822b ||
+        internal==0x8c42 || internal==0x8c43 || internal==0x8d62);
     bool fmt_ok=(format==GL_RGBA || format==GL_BGRA || format==GL_RGB ||
-        format==0x1906 || format==0x1909 || format==0x190a);
-    bool type_ok=(type==GL_UNSIGNED_BYTE || type==0x140b || type==0x8d61);
+        format==0x1906 || format==0x1909 || format==0x190a ||
+        format==0x1903 || format==0x8227 || format==0x8c42);
+    bool type_ok=(type==GL_UNSIGNED_BYTE || type==0x140b || type==0x8d61 ||
+        type==0x1406 || type==0x8368 || type==0x8363 || type==0x8033 || type==0x8034);
     if(!surface || plane || width!=IOSurfaceGetWidth(surface) || height!=IOSurfaceGetHeight(surface) ||
         !int_ok || !fmt_ok || !type_ok) {
         static unsigned rej_count;
@@ -320,7 +336,16 @@ static bool set_current(id cls,SEL command,id object)
         if(!entry)return false;
         if(old==object)return sgfx_ui_context_bind(c);
         if(manage)retain_object(object);
-        if(!sgfx_ui_context_bind(c)) {if(manage)release_object(object);return false;}
+        if(!sgfx_ui_context_bind(c)) {
+            static unsigned bind_err_seen;
+            if(++bind_err_seen<=12) {
+                struct sgfx_ui_report rpt={0};(void)sgfx_ui_context_report(c,&rpt);
+                fprintf(stderr,"UGG EAGL: setCurrentContext bind fail #%u ctx=%p ctx_err=%u grp_err=%u\n",
+                    bind_err_seen,(void *)object,rpt.first_failure,rpt.group_failure);
+                (void)fflush(stderr);
+            }
+            if(manage)release_object(object);return false;
+        }
         held_current=object;held_current_retained=manage;
         if(old_retained)release_object(old);return true;
     }
