@@ -711,7 +711,20 @@ diff --git a/bsd/dev/santoni_gpu_ir3_rules.h b/bsd/dev/santoni_gpu_ir3_rules.h
 diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
 --- a/bsd/dev/santoni_gpu_pm4.c
 +++ b/bsd/dev/santoni_gpu_pm4.c
-@@ -38,9 +38,9 @@ static bool PM4_FN sgpu_pm4_header(uint32_t h,uint32_t *op,uint32_t *count,uint3
+@@ -17,6 +17,12 @@ struct pm4_walk {
+     uint32_t active_va[SGPU_PM4_DEPTH],active_bytes[SGPU_PM4_DEPTH];
+     bool prepare;
+ };
++static bool PM4_FN sgpu_pm4_fail(const struct pm4_walk *w,uint32_t kind,uint32_t op,uint32_t info)
++{
++    if (w && w->policy && w->policy->fail_check)
++        w->policy->fail_check(w->policy->state_context,kind,op,info);
++    return false;
++}
+ static uint32_t PM4_FN sgpu_pm4_parity(uint32_t value)
+ {
+     uint32_t p=1;
+@@ -38,9 +44,9 @@ static bool PM4_FN sgpu_pm4_header(uint32_t h,uint32_t *op,uint32_t *count,uint3
      }
      return false;
  }
@@ -723,7 +736,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
      for (uint32_t i=0;i<w->nr;i++) {
          const struct sgpu_graphics_range *r=&w->ranges[i];
          if ((!write || r->flags==SGPU_GRAPHICS_RW) && va>=r->gpu_va &&
-@@ -48,6 +48,10 @@ static bool PM4_FN sgpu_pm4_data(const struct pm4_walk *w,uint64_t va,uint32_t b
+@@ -48,6 +54,10 @@ static bool PM4_FN sgpu_pm4_data(const struct pm4_walk *w,uint64_t va,uint32_t b
      }
      return false;
  }
@@ -734,7 +747,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
  static const struct sgpu_graphics_snapshot *PM4_FN sgpu_pm4_snapshot(
      const struct pm4_walk *w,uint32_t va,uint32_t bytes,bool original)
  {
-@@ -69,19 +73,24 @@ static const struct sgpu_pm4_rule *PM4_FN sgpu_pm4_rule(const struct pm4_walk *w
+@@ -69,19 +79,24 @@ static const struct sgpu_pm4_rule *PM4_FN sgpu_pm4_rule(const struct pm4_walk *w
  }
  static uint32_t PM4_FN sgpu_pm4_state_check(struct pm4_walk *w,const struct sgpu_pm4_state *state)
  {
@@ -762,16 +775,41 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
      return true;
  }
  static bool PM4_FN sgpu_pm4_state_data(struct pm4_walk *w,uint32_t *low,uint32_t high,
-@@ -179,7 +188,7 @@ static bool PM4_FN sgpu_pm4_registers(struct pm4_walk *w,uint32_t reg,uint32_t *
+@@ -161,25 +176,28 @@ static bool PM4_FN sgpu_pm4_registers(struct pm4_walk *w,uint32_t reg,uint32_t *
+ {
+     for (uint32_t i=0;i<count;) {
+         const struct sgpu_pm4_rule *r=sgpu_pm4_rule(w,reg+i);
+-        if (!r || (p[i]&~r->allowed_bits) || (p[i]&r->required_mask)!=r->required_value) return false;
++        if (!r || (p[i]&~r->allowed_bits) || (p[i]&r->required_mask)!=r->required_value)
++            return sgpu_pm4_fail(w,r?2u:1u,reg+i,p[i]);
+         if (r->kind==SG_PM4_VALUE) {i++;continue;}
+         if (r->kind==SG_PM4_SHADER64) {
+             /* A505 word indices from a5xx.xml, never an arbitrary register.
+              * Content policy must bind this entry point to an approved shader. */
+             if ((r->reg!=0xe5ac && r->reg!=0xe5c3) || i+1>=count || p[i+1] ||
+                 r->shift || r->address_flags || r->address_value || r->alignment!=128 ||
+-                !r->minimum_bytes || (r->minimum_bytes&127u))return false;
++                !r->minimum_bytes || (r->minimum_bytes&127u))return sgpu_pm4_fail(w,3u,reg+i,p[i]);
+             struct sgpu_pm4_state state={.block=r->reg==0xe5ac?8u:12u,
+                 .bytes=r->minimum_bytes,.shader_object=true};
+-            if (!sgpu_pm4_state_data(w,&p[i],p[i+1],&state))return false;
++            if (!sgpu_pm4_state_data(w,&p[i],p[i+1],&state))return sgpu_pm4_fail(w,4u,reg+i,p[i]);
+             i+=2;continue;
+         }
+         if ((r->kind!=SG_PM4_READ64 && r->kind!=SG_PM4_WRITE64) || i+1>=count ||
+             p[i+1] || r->shift>12 || !r->alignment || (r->alignment&(r->alignment-1)) ||
              r->alignment>SGPU_PAGE || !r->minimum_bytes ||
-             (p[i]&r->address_flags)!=r->address_value) return false;
+-            (p[i]&r->address_flags)!=r->address_value) return false;
++            (p[i]&r->address_flags)!=r->address_value) return sgpu_pm4_fail(w,5u,reg+i,p[i]);
          uint64_t va=(uint64_t)(p[i]&~r->address_flags)<<r->shift;
 -        if (va&(r->alignment-1) || !sgpu_pm4_data(w,va,r->minimum_bytes,r->kind==SG_PM4_WRITE64)) return false;
-+        if (!sgpu_pm4_data_aligned(w,va,r->minimum_bytes,r->kind==SG_PM4_WRITE64,r->alignment)) return false;
++        if (w->policy->state_check && r->reg==0xe155u && !p[i] && !p[i+1]) {i+=2;continue;}
++        if (!sgpu_pm4_data_aligned(w,va,r->minimum_bytes,r->kind==SG_PM4_WRITE64,r->alignment))
++            return sgpu_pm4_fail(w,6u,reg+i,p[i]);
          i+=2;
      }
      return !w->policy->register_check || w->policy->register_check(w->policy->state_context,reg,p,count);
-@@ -258,6 +267,11 @@ static bool PM4_FN sgpu_pm4_packet_shape(struct pm4_walk *w,uint32_t op,uint32_t
+@@ -258,6 +276,11 @@ static bool PM4_FN sgpu_pm4_packet_shape(struct pm4_walk *w,uint32_t op,uint32_t
          return n==4 && (p[0]==4 || p[0]==0x1d ||
              ((p[0]==0x1c || p[0]==0x1e) && w->policy->packet_check)) &&
              sgpu_pm4_data(w,(uint64_t)p[1]|((uint64_t)p[2]<<32),4,true);
@@ -783,7 +821,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
      case 0x28:case 0x29:case 0x38:return sgpu_pm4_draw(w,op,p,n);
      default:return false; /* no secure/protected/preemption/SMMU/compute or unbounded wait packets */
      }
-@@ -277,12 +291,18 @@ static bool PM4_FN sgpu_pm4_walk(struct pm4_walk *w,uint32_t va,uint32_t bytes)
+@@ -277,20 +300,27 @@ static bool PM4_FN sgpu_pm4_walk(struct pm4_walk *w,uint32_t va,uint32_t bytes)
          if ((uint64_t)va<(uint64_t)w->active_va[i]+w->active_bytes[i] &&
              (uint64_t)w->active_va[i]<(uint64_t)va+bytes) return false;
      if (w->policy->state_check) {
@@ -808,6 +846,17 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
      }
      w->active_va[w->depth]=va;w->active_bytes[w->depth++]=bytes;w->nodes++;w->words+=bytes/4;
      uint32_t *words=s->words+(va-s->gpu_va)/4;
+     for (uint32_t pos=0;pos<bytes/4;) {
+         uint32_t type,op,count;
+-        if (!sgpu_pm4_header(words[pos],&op,&count,&type) || count>bytes/4-pos-1) return false;
++        if (!sgpu_pm4_header(words[pos],&op,&count,&type) || count>bytes/4-pos-1)
++            return sgpu_pm4_fail(w,7u,pos,words[pos]);
+         bool ok=type==4?sgpu_pm4_registers(w,op,&words[pos+1],count):sgpu_pm4_packet(w,op,&words[pos+1],count);
+-        if (!ok)return false;
++        if (!ok)return sgpu_pm4_fail(w,type==4?8u:9u,op,count?words[pos+1]:0u);
+         pos+=count+1;
+     }
+     w->depth--;return true;
 diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
 --- a/bsd/dev/santoni_gpu_pm4.h
 +++ b/bsd/dev/santoni_gpu_pm4.h
@@ -820,10 +869,18 @@ diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
  #define SGPU_PM4_RULES 512u /* bounded closed A505 raster inventory, not arbitrary register access */
  enum sgpu_pm4_kind { SG_PM4_VALUE, SG_PM4_READ64, SG_PM4_WRITE64, SG_PM4_SHADER64 };
  struct sgpu_pm4_rule {
+@@ -40,6 +40,7 @@ struct sgpu_pm4_policy {
+     bool (*register_check)(void *,uint32_t,const uint32_t *,uint32_t);
+     bool (*draw_check)(void *,uint32_t,const uint32_t *,uint32_t);
+     bool (*packet_check)(void *,uint32_t,const uint32_t *,uint32_t);
++    void (*fail_check)(void *,uint32_t,uint32_t,uint32_t);
+ };
+ /* Private snapshots cover full command BOs; roots select execute intervals.
+  * Preparation relocates command and explicitly approved immutable VS/FS state
 diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
 --- a/bsd/dev/santoni_gpu_raster.c
 +++ b/bsd/dev/santoni_gpu_raster.c
-@@ -6,8 +6,16 @@
+@@ -6,8 +6,21 @@
  #include "santoni_gpu_raster_rules.h"
  #include "santoni_gpu_raster_fields.h"
  _Static_assert(RASTER_REGISTERS<=RASTER_MAX_REGS,"bounded register inventory");
@@ -839,10 +896,15 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
 +    if(!c->error) {c->error=error;c->fail_reg=reg;c->fail_op=op;c->fail_info=info;}
 +    return false;
 +}
++static void SGPU_RASTER_FN sgpu_raster_pm4_fail(void *opaque,uint32_t kind,uint32_t reg_or_op,uint32_t info)
++{
++    struct sgpu_raster_context *c=opaque;
++    if(c && !c->error && !c->fail_op && !c->fail_reg) {c->fail_op=kind;c->fail_reg=reg_or_op;c->fail_info=info;}
++}
  static int SGPU_RASTER_FN sgpu_raster_index_for(uint32_t reg)
  {
      uint32_t low=0,high=RASTER_REGISTERS;
-@@ -18,10 +26,13 @@ static bool SGPU_RASTER_FN sgpu_raster_have(const struct sgpu_raster_context *c,
+@@ -18,10 +31,13 @@ static bool SGPU_RASTER_FN sgpu_raster_have(const struct sgpu_raster_context *c,
  {return index<RASTER_REGISTERS && c->seen[index];}
  #define VALUE(c,name) ((c)->registers[R_##name])
  #define HAVE(c,name) sgpu_raster_have((c),R_##name)
@@ -859,7 +921,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      return true;
  }
  static bool SGPU_RASTER_FN sgpu_raster_owned(const struct sgpu_raster_context *c,uint32_t va,uint64_t bytes,bool writable,uint32_t *handle)
-@@ -35,10 +46,44 @@ static bool SGPU_RASTER_FN sgpu_raster_owned(const struct sgpu_raster_context *c
+@@ -35,10 +51,44 @@ static bool SGPU_RASTER_FN sgpu_raster_owned(const struct sgpu_raster_context *c
      }
      return false;
  }
@@ -906,7 +968,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      return (word&0x7fffffffu)<=0x45800000u;
  }
  static bool SGPU_RASTER_FN sgpu_raster_rectangle_inside(uint32_t tl,uint32_t br,uint32_t outer_tl,uint32_t outer_br)
-@@ -48,59 +93,123 @@ static bool SGPU_RASTER_FN sgpu_raster_rectangle_inside(uint32_t tl,uint32_t br,
+@@ -48,59 +98,123 @@ static bool SGPU_RASTER_FN sgpu_raster_rectangle_inside(uint32_t tl,uint32_t br,
      return left<=right && top<=bottom && left>=(outer_tl&0x7fff) && top>=((outer_tl>>16)&0x7fff) &&
          right<=(outer_br&0x7fff) && bottom<=((outer_br>>16)&0x7fff);
  }
@@ -953,7 +1015,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
 +        uint32_t bpp=sgpu_raster_rb_fmt_bpp(VALUE(c,RB_MRT_0_BUF_INFO)&0xffu);
 +        uint64_t pitch=(uint64_t)VALUE(c,RB_MRT_0_PITCH)<<6,layer=(uint64_t)VALUE(c,RB_MRT_0_ARRAY_PITCH)<<6;
 +        if(!bpp || !pitch || pitch>UINT32_MAX || !layer || layer>UINT32_MAX ||
-+            (uint64_t)(right+1)*bpp>pitch || pitch*(bottom+1)>layer ||
++            (VALUE(c,RB_MRT_0_BASE_LO)&63u) || (uint64_t)(right+1)*bpp>pitch || pitch*(bottom+1)>layer ||
 +            !sgpu_raster_owned(c,VALUE(c,RB_MRT_0_BASE_LO),layer,true,&c->target_handle))
 +            return sgpu_raster_fail(c,RASTER_TARGET,0xe155,VALUE(c,RB_MRT_0_BASE_LO),(uint32_t)layer);
 +        c->target_va=VALUE(c,RB_MRT_0_BASE_LO);c->pitch=(uint32_t)pitch;c->layer_bytes=(uint32_t)layer;
@@ -1068,7 +1130,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      for(unsigned i=0;i<32;i++)if(s->load.constant_reads[i]&~s->constants[i])return false;
      return true;
  }
-@@ -108,13 +217,17 @@ static bool SGPU_RASTER_FN sgpu_raster_stage_ready(struct sgpu_raster_context *c
+@@ -108,13 +222,17 @@ static bool SGPU_RASTER_FN sgpu_raster_stage_ready(struct sgpu_raster_context *c
  {
      struct sgpu_raster_stage *s=&c->stage[stage];
      if(!s->object_ready || !s->load_ready || s->object_va!=s->load_va || s->object.extent!=s->load.extent ||
@@ -1092,7 +1154,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      }
      return true;
  }
-@@ -123,80 +236,165 @@ static bool SGPU_RASTER_FN sgpu_raster_config_ready(struct sgpu_raster_context *
+@@ -123,80 +241,165 @@ static bool SGPU_RASTER_FN sgpu_raster_config_ready(struct sgpu_raster_context *
      const uint32_t required[]={R_HLSQ_VS_CONSTLEN,R_HLSQ_FS_CONSTLEN,R_HLSQ_VS_INSTRLEN,R_HLSQ_FS_INSTRLEN,
          R_HLSQ_VS_CONFIG,R_HLSQ_FS_CONFIG,R_SP_VS_CONFIG,R_SP_FS_CONFIG,R_SP_VS_CTRL_REG0,R_SP_FS_CTRL_REG0,
          R_HLSQ_VS_CNTL,R_HLSQ_FS_CNTL,R_SP_FS_OUTPUT_0_REG,R_RB_FS_OUTPUT_CNTL,R_RB_RENDER_COMPONENTS,
@@ -1162,11 +1224,6 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
 +        uint32_t xy=(h4>>16u)&0xffu;
 +        if(xy<252u && !sgpu_raster_mark_lanes(fs_inputs,xy,(rc0>>6u)&3u))
 +            return sgpu_raster_fail(c,RASTER_CONFIG,0xe788,h4,rc0);
-+    }
-+    if((rc0>>8u)&3u) {
-+        uint32_t zw=(h4>>24u)&0xffu;
-+        if(zw<252u && !sgpu_raster_mark_lanes(fs_inputs,zw,((rc0>>8u)&3u)<<2u))
-+            return sgpu_raster_fail(c,RASTER_CONFIG,0xe788,h4,rc0);
      }
 -    /* Exact capture/source-derived packed link, no guessed varying mapping.
 -     * Slots0,1 come from VS r1.xy, both actually written; r0.xyzw is position
@@ -1179,6 +1236,11 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
 -    for(unsigned i=0;i<sizeof(raster_ui_bindings)/sizeof(raster_ui_bindings[0]);i++) {
 -        const struct sgpu_raster_ui_binding *b=&raster_ui_bindings[i];
 -        if(!sgpu_raster_have(c,b->index) || c->registers[b->index]!=(varying?b->quad:b->plain))return sgpu_raster_failure(c,RASTER_CONFIG);
++    if((rc0>>8u)&3u) {
++        uint32_t zw=(h4>>24u)&0xffu;
++        if(zw<252u && !sgpu_raster_mark_lanes(fs_inputs,zw,((rc0>>8u)&3u)<<2u))
++            return sgpu_raster_fail(c,RASTER_CONFIG,0xe788,h4,rc0);
++    }
 +    if((rc1&1u) && ((h2>>16u)&0xffu)<252u && !sgpu_raster_mark_lanes(fs_inputs,(h2>>16u)&0xffu,1u))
 +        return sgpu_raster_fail(c,RASTER_CONFIG,0xe786,h2,rc1);
 +    if((rc1&2u) && (h2&0xffu)<252u && !sgpu_raster_mark_lanes(fs_inputs,h2&0xffu,1u))
@@ -1306,7 +1368,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      if(state->shader_object) {s->object=result;s->object_va=state->gpu_va;s->object_ready=true;}
      else {s->load=result;s->load_va=state->gpu_va;s->load_ready=true;s->units=state->units;}
      return result.extent;
-@@ -205,16 +403,20 @@ static bool SGPU_RASTER_FN sgpu_raster_check_registers(void *opaque,uint32_t reg
+@@ -205,16 +408,20 @@ static bool SGPU_RASTER_FN sgpu_raster_check_registers(void *opaque,uint32_t reg
  {
      struct sgpu_raster_context *c=opaque;
      for(uint32_t i=0;i<count;i++) {
@@ -1335,7 +1397,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
          c->registers[index]=value;c->seen[index]=true;
      }
      return true;
-@@ -222,10 +424,13 @@ static bool SGPU_RASTER_FN sgpu_raster_check_registers(void *opaque,uint32_t reg
+@@ -222,10 +429,13 @@ static bool SGPU_RASTER_FN sgpu_raster_check_registers(void *opaque,uint32_t reg
  static bool SGPU_RASTER_FN sgpu_raster_check_draw(void *opaque,uint32_t op,const uint32_t *p,uint32_t n)
  {
      struct sgpu_raster_context *c=opaque;
@@ -1353,7 +1415,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      c->draws++;return true;
  }
  static bool SGPU_RASTER_FN sgpu_raster_check_packet(void *opaque,uint32_t op,const uint32_t *p,uint32_t n)
-@@ -233,28 +438,38 @@ static bool SGPU_RASTER_FN sgpu_raster_check_packet(void *opaque,uint32_t op,con
+@@ -233,42 +443,54 @@ static bool SGPU_RASTER_FN sgpu_raster_check_packet(void *opaque,uint32_t op,con
      struct sgpu_raster_context *c=opaque;
      switch(op) {
      case 0x6c:
@@ -1378,7 +1440,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      case 0x46:
 -        if(n==1)return (p[0]==25 || p[0]==38) && c->bypass?true:sgpu_raster_failure(c,RASTER_CONTROL);
 -        if(n!=4 || !c->bypass)return sgpu_raster_failure(c,RASTER_CONTROL);
-+        if(n==1)return (p[0]==25 || p[0]==38) && c->bypass?true:sgpu_raster_fail(c,RASTER_CONTROL,0,op,p[0]);
++        if(n==1)return (p[0]==24 || p[0]==25 || p[0]==38) && c->bypass?true:sgpu_raster_fail(c,RASTER_CONTROL,0,op,p[0]);
 +        if(n!=4 || !c->bypass)return sgpu_raster_fail(c,RASTER_CONTROL,0,op,n);
          if(p[0]==30) {
 -            if(!HAVE(c,RB_BLIT_CNTL) || VALUE(c,RB_BLIT_CNTL)!=E_BLIT_MRT0 || !HAVE(c,RB_CLEAR_CNTL) ||
@@ -1405,7 +1467,16 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      }
  }
  void SGPU_RASTER_FN sgpu_raster_policy(struct sgpu_raster_context *c,struct sgpu_pm4_policy *policy)
-@@ -268,7 +483,8 @@ bool SGPU_RASTER_FN sgpu_raster_init(struct sgpu_raster_context *c,const struct
+ {
+     *policy=(struct sgpu_pm4_policy){.rules=raster_rules,.count=RASTER_REGISTERS,.draw=true,
+-        .events_without_address=(UINT64_C(1)<<25)|(UINT64_C(1)<<38),.state_check=sgpu_raster_check_state,.state_context=c,
+-        .register_check=sgpu_raster_check_registers,.draw_check=sgpu_raster_check_draw,.packet_check=sgpu_raster_check_packet};
++        .events_without_address=(UINT64_C(1)<<24)|(UINT64_C(1)<<25)|(UINT64_C(1)<<38),.state_check=sgpu_raster_check_state,.state_context=c,
++        .register_check=sgpu_raster_check_registers,.draw_check=sgpu_raster_check_draw,.packet_check=sgpu_raster_check_packet,
++        .fail_check=sgpu_raster_pm4_fail};
+ }
+ bool SGPU_RASTER_FN sgpu_raster_init(struct sgpu_raster_context *c,const struct sgpu_graphics_range *ranges,uint32_t count)
+ {
      if(!c || !ranges || !count || count>64)return false;
      memset(c,0,sizeof(*c));c->ranges=ranges;c->range_count=count;
      for(uint32_t i=0;i<count;i++) {
