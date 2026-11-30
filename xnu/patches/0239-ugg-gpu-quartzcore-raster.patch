@@ -1,4 +1,5 @@
 diff --git a/bsd/dev/santoni_gpu_descriptors.c b/bsd/dev/santoni_gpu_descriptors.c
+index 15c416f..a6cf0b8 100644
 --- a/bsd/dev/santoni_gpu_descriptors.c
 +++ b/bsd/dev/santoni_gpu_descriptors.c
 @@ -3,37 +3,73 @@
@@ -109,7 +110,81 @@ diff --git a/bsd/dev/santoni_gpu_descriptors.c b/bsd/dev/santoni_gpu_descriptors
 +    struct sgpu_texture_result checked={owned->handle,va,width,height,pitch,(uint32_t)total};*result=checked;return true;
  }
  #endif /* ARM64_BOARD_CONFIG_SANTONI */
+diff --git a/bsd/dev/santoni_gpu_graphics.c b/bsd/dev/santoni_gpu_graphics.c
+index 433131b..b9e7d79 100644
+--- a/bsd/dev/santoni_gpu_graphics.c
++++ b/bsd/dev/santoni_gpu_graphics.c
+@@ -193,6 +193,28 @@ bool CLIENT_FN sgpu_graphics_free(struct sgpu_graphics *c, uint64_t owner, uint3
+     struct sgpu_graphics_bo *b=sgpu_graphics_lookup(c,handle);
+     return b && !b->private_ib && sgpu_graphics_retire(c,b);
+ }
++static bool CLIENT_FN sgpu_graphics_snapshot_bo(struct sgpu_graphics *c, uint32_t src_handle,
++    struct sgpu_graphics_bo *source, uint32_t *snapshot_sources, struct sgpu_graphics_snapshot *snapshots,
++    uint32_t *out_index)
++{
++    if (c->snapshot_count>=SGPU_GRAPHICS_IBS) return false;
++    uint32_t snap_bytes=(source->bytes+3u)&~3u;
++    if (snap_bytes>source->pages*SGPU_PAGE) snap_bytes=source->pages*SGPU_PAGE;
++    if (snap_bytes>SGPU_GRAPHICS_IB_BYTES) return false;
++    uint32_t handle=sgpu_graphics_allocate(c,snap_bytes,SGPU_GRAPHICS_RO,true);
++    if (!handle) return false;
++    uint32_t index=c->snapshot_count++;
++    c->snapshots[index]=handle;snapshot_sources[index]=src_handle;
++    struct sgpu_graphics_bo *snapshot=sgpu_graphics_lookup(c,handle);
++    /* Copy the entire command BO once. State groups outside a root's
++     * execute interval must also be immutable; they can be relocated
++     * within this one private copy. Root offsets/lengths stay bounded. */
++    memcpy(snapshot->memory.va,source->memory.va,source->bytes);
++    snapshots[index]=(struct sgpu_graphics_snapshot){c->va_base+source->first*SGPU_PAGE,
++        c->va_base+snapshot->first*SGPU_PAGE,snap_bytes,(uint32_t *)(void *)snapshot->memory.va};
++    if (out_index) *out_index=index;
++    return true;
++}
+ static bool CLIENT_FN sgpu_graphics_drop_snapshots(struct sgpu_graphics *c)
+ {
+     for (uint32_t i=0;i<c->snapshot_count;i++) {
+@@ -230,21 +252,28 @@ uint32_t CLIENT_FN sgpu_graphics_submit(struct sgpu_graphics *c, uint64_t owner,
+         struct sgpu_graphics_bo *source=sgpu_graphics_lookup(c,input[i].handle);
+         uint32_t index=0;
+         for (;index<c->snapshot_count;index++) if (snapshot_sources[index]==input[i].handle) break;
+-        if (index==c->snapshot_count) {
+-            uint32_t handle=sgpu_graphics_allocate(c,source->bytes,SGPU_GRAPHICS_RO,true);
+-            if (!handle) {if (!c->quarantined) sgpu_graphics_drop_snapshots(c);return 0;}
+-            c->snapshots[c->snapshot_count++]=handle;snapshot_sources[index]=input[i].handle;
+-            struct sgpu_graphics_bo *snapshot=sgpu_graphics_lookup(c,handle);
+-            /* Copy the entire command BO once. State groups outside a root's
+-             * execute interval must also be immutable; they can be relocated
+-             * within this one private copy. Root offsets/lengths stay bounded. */
+-            memcpy(snapshot->memory.va,source->memory.va,source->bytes);
+-            snapshots[index]=(struct sgpu_graphics_snapshot){c->va_base+source->first*SGPU_PAGE,
+-                c->va_base+snapshot->first*SGPU_PAGE,source->bytes,(uint32_t *)(void *)snapshot->memory.va};
++        if (index==c->snapshot_count &&
++            !sgpu_graphics_snapshot_bo(c,input[i].handle,source,snapshot_sources,snapshots,&index)) {
++            if (!c->quarantined) sgpu_graphics_drop_snapshots(c);
++            return 0;
+         }
+         command_snapshot[i]=index;
+         commands[i]=(struct sgpu_graphics_command){snapshots[index].gpu_va+input[i].offset,input[i].bytes};
+     }
++    /* Also snapshot small (<= 64 KiB) companion BOs in handles[] so Mesa's
++     * separate shader/constant/sub-IB BOs can be validated and relocated. */
++    for (uint32_t i=0;i<nb && c->snapshot_count<SGPU_GRAPHICS_IBS;i++) {
++        bool already=false;
++        for (uint32_t j=0;j<c->snapshot_count;j++)
++            if (snapshot_sources[j]==ids[i]) {already=true;break;}
++        if (already) continue;
++        struct sgpu_graphics_bo *source=sgpu_graphics_lookup(c,ids[i]);
++        if (!source || source->private_ib || source->bytes>SGPU_GRAPHICS_IB_BYTES) continue;
++        if (!sgpu_graphics_snapshot_bo(c,ids[i],source,snapshot_sources,snapshots,NULL)) {
++            if (c->quarantined) return 0;
++            break; /* private pool full; optional companion snapshots only */
++        }
++    }
+     if (!c->ops.prepare_ibs(c->ops.ctx,snapshots,c->snapshot_count,commands,ni,ranges,nb)) {sgpu_graphics_drop_snapshots(c);return 0;}
+     if(c->ops.validate_ibs) {
+         if(!c->ops.validate_ibs(c->ops.ctx,snapshots,c->snapshot_count,commands,ni,ranges,nb)) {
 diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
+index b20a1cd..a86bc80 100644
 --- a/bsd/dev/santoni_gpu_ir3.c
 +++ b/bsd/dev/santoni_gpu_ir3.c
 @@ -4,48 +4,63 @@
@@ -486,6 +561,7 @@ diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
  }
  #endif /* ARM64_BOARD_CONFIG_SANTONI */
 diff --git a/bsd/dev/santoni_gpu_ir3.h b/bsd/dev/santoni_gpu_ir3.h
+index 4726bb7..8201351 100644
 --- a/bsd/dev/santoni_gpu_ir3.h
 +++ b/bsd/dev/santoni_gpu_ir3.h
 @@ -7,9 +7,10 @@ struct sgpu_ir3_limits {
@@ -501,6 +577,7 @@ diff --git a/bsd/dev/santoni_gpu_ir3.h b/bsd/dev/santoni_gpu_ir3.h
      uint64_t constant_reads[32]; /* exact used scalars, not a guessed prefix */
      uint32_t bary_instructions,synchronizations;
 diff --git a/bsd/dev/santoni_gpu_ir3_rules.h b/bsd/dev/santoni_gpu_ir3_rules.h
+index 18547ac..1516d04 100644
 --- a/bsd/dev/santoni_gpu_ir3_rules.h
 +++ b/bsd/dev/santoni_gpu_ir3_rules.h
 @@ -1,61 +1,150 @@
@@ -709,22 +786,27 @@ diff --git a/bsd/dev/santoni_gpu_ir3_rules.h b/bsd/dev/santoni_gpu_ir3_rules.h
 +#define IR3_SAM_A(v) ((uint32_t)(((v)>>49u)&UINT64_C(0x1)))
 +#define IR3_SAM_O(v) ((uint32_t)(((v)>>52u)&UINT64_C(0x1)))
 diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
+index aba6152..aa2d127 100644
 --- a/bsd/dev/santoni_gpu_pm4.c
 +++ b/bsd/dev/santoni_gpu_pm4.c
-@@ -17,6 +17,12 @@ struct pm4_walk {
+@@ -17,6 +17,16 @@ struct pm4_walk {
      uint32_t active_va[SGPU_PM4_DEPTH],active_bytes[SGPU_PM4_DEPTH];
      bool prepare;
  };
++static bool PM4_FN sgpu_pm4_policy_fail(const struct sgpu_pm4_policy *policy,uint32_t kind,uint32_t op,uint32_t info)
++{
++    if (policy && policy->fail_check)
++        policy->fail_check(policy->state_context,kind,op,info);
++    return false;
++}
 +static bool PM4_FN sgpu_pm4_fail(const struct pm4_walk *w,uint32_t kind,uint32_t op,uint32_t info)
 +{
-+    if (w && w->policy && w->policy->fail_check)
-+        w->policy->fail_check(w->policy->state_context,kind,op,info);
-+    return false;
++    return sgpu_pm4_policy_fail(w?w->policy:NULL,kind,op,info);
 +}
  static uint32_t PM4_FN sgpu_pm4_parity(uint32_t value)
  {
      uint32_t p=1;
-@@ -38,9 +44,9 @@ static bool PM4_FN sgpu_pm4_header(uint32_t h,uint32_t *op,uint32_t *count,uint3
+@@ -38,9 +48,9 @@ static bool PM4_FN sgpu_pm4_header(uint32_t h,uint32_t *op,uint32_t *count,uint3
      }
      return false;
  }
@@ -736,7 +818,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
      for (uint32_t i=0;i<w->nr;i++) {
          const struct sgpu_graphics_range *r=&w->ranges[i];
          if ((!write || r->flags==SGPU_GRAPHICS_RW) && va>=r->gpu_va &&
-@@ -48,6 +54,10 @@ static bool PM4_FN sgpu_pm4_data(const struct pm4_walk *w,uint64_t va,uint32_t b
+@@ -48,6 +58,10 @@ static bool PM4_FN sgpu_pm4_data(const struct pm4_walk *w,uint64_t va,uint32_t b
      }
      return false;
  }
@@ -747,7 +829,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
  static const struct sgpu_graphics_snapshot *PM4_FN sgpu_pm4_snapshot(
      const struct pm4_walk *w,uint32_t va,uint32_t bytes,bool original)
  {
-@@ -69,19 +79,24 @@ static const struct sgpu_pm4_rule *PM4_FN sgpu_pm4_rule(const struct pm4_walk *w
+@@ -69,19 +83,24 @@ static const struct sgpu_pm4_rule *PM4_FN sgpu_pm4_rule(const struct pm4_walk *w
  }
  static uint32_t PM4_FN sgpu_pm4_state_check(struct pm4_walk *w,const struct sgpu_pm4_state *state)
  {
@@ -775,7 +857,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
      return true;
  }
  static bool PM4_FN sgpu_pm4_state_data(struct pm4_walk *w,uint32_t *low,uint32_t high,
-@@ -161,25 +176,28 @@ static bool PM4_FN sgpu_pm4_registers(struct pm4_walk *w,uint32_t reg,uint32_t *
+@@ -161,25 +180,28 @@ static bool PM4_FN sgpu_pm4_registers(struct pm4_walk *w,uint32_t reg,uint32_t *
  {
      for (uint32_t i=0;i<count;) {
          const struct sgpu_pm4_rule *r=sgpu_pm4_rule(w,reg+i);
@@ -809,7 +891,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
          i+=2;
      }
      return !w->policy->register_check || w->policy->register_check(w->policy->state_context,reg,p,count);
-@@ -258,6 +276,11 @@ static bool PM4_FN sgpu_pm4_packet_shape(struct pm4_walk *w,uint32_t op,uint32_t
+@@ -258,6 +280,11 @@ static bool PM4_FN sgpu_pm4_packet_shape(struct pm4_walk *w,uint32_t op,uint32_t
          return n==4 && (p[0]==4 || p[0]==0x1d ||
              ((p[0]==0x1c || p[0]==0x1e) && w->policy->packet_check)) &&
              sgpu_pm4_data(w,(uint64_t)p[1]|((uint64_t)p[2]<<32),4,true);
@@ -821,9 +903,19 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
      case 0x28:case 0x29:case 0x38:return sgpu_pm4_draw(w,op,p,n);
      default:return false; /* no secure/protected/preemption/SMMU/compute or unbounded wait packets */
      }
-@@ -277,20 +300,27 @@ static bool PM4_FN sgpu_pm4_walk(struct pm4_walk *w,uint32_t va,uint32_t bytes)
+@@ -270,27 +297,34 @@ static bool PM4_FN sgpu_pm4_packet(struct pm4_walk *w,uint32_t op,uint32_t *p,ui
+ static bool PM4_FN sgpu_pm4_walk(struct pm4_walk *w,uint32_t va,uint32_t bytes)
+ {
+     if ((va|bytes)&3 || !bytes || w->depth>=SGPU_PM4_DEPTH || w->nodes>=SGPU_PM4_NODES ||
+-        bytes/4>SGPU_PM4_WORDS-w->words) return false;
++        bytes/4>SGPU_PM4_WORDS-w->words) return sgpu_pm4_fail(w,17u,va,bytes);
+     const struct sgpu_graphics_snapshot *s=sgpu_pm4_snapshot(w,va,bytes,false);
+-    if (!s) return false;
++    if (!s) return sgpu_pm4_fail(w,18u,va,bytes);
+     for (uint32_t i=0;i<w->depth;i++)
          if ((uint64_t)va<(uint64_t)w->active_va[i]+w->active_bytes[i] &&
-             (uint64_t)w->active_va[i]<(uint64_t)va+bytes) return false;
+-            (uint64_t)w->active_va[i]<(uint64_t)va+bytes) return false;
++            (uint64_t)w->active_va[i]<(uint64_t)va+bytes) return sgpu_pm4_fail(w,19u,va,bytes);
      if (w->policy->state_check) {
 -        if (w->code_count>=SGPU_PM4_STATE_SPANS)return false;
 -        for (uint32_t i=0;i<w->data_count;i++)
@@ -835,10 +927,10 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
 +        for (uint32_t i=0;i<w->code_count;i++)
 +            if (w->code[i].va==va && w->code[i].bytes==bytes) {code_idx=i;break;}
 +        if (code_idx==UINT32_MAX) {
-+            if (w->code_count>=SGPU_PM4_STATE_SPANS)return false;
++            if (w->code_count>=SGPU_PM4_STATE_SPANS)return sgpu_pm4_fail(w,20u,w->code_count,va);
 +            for (uint32_t i=0;i<w->data_count;i++)
 +                if ((uint64_t)va<(uint64_t)w->data[i].va+w->data[i].bytes &&
-+                    (uint64_t)w->data[i].va<(uint64_t)va+bytes)return false;
++                    (uint64_t)w->data[i].va<(uint64_t)va+bytes)return sgpu_pm4_fail(w,21u,va,bytes);
 +            code_idx=w->code_count;
 +            w->code[w->code_count].va=va;w->code[w->code_count++].bytes=bytes;
 +        }
@@ -857,7 +949,64 @@ diff --git a/bsd/dev/santoni_gpu_pm4.c b/bsd/dev/santoni_gpu_pm4.c
          pos+=count+1;
      }
      w->depth--;return true;
+@@ -300,36 +334,45 @@ static bool PM4_FN sgpu_pm4_inputs(const struct sgpu_pm4_policy *policy,
+     const struct sgpu_graphics_range *r,uint32_t nr)
+ {
+     if (!policy || policy->count>SGPU_PM4_RULES || policy->vm_profile>SGPU_GRAPHICS_VM_WIDE || (policy->count && !policy->rules) || !s || !ns ||
+-        ns>SGPU_GRAPHICS_IBS || !roots || !ni || ni>SGPU_GRAPHICS_IBS || !r || !nr || nr>SGPU_GRAPHICS_BOS) return false;
++        ns>SGPU_GRAPHICS_IBS || !roots || !ni || ni>SGPU_GRAPHICS_IBS || !r || !nr || nr>SGPU_GRAPHICS_BOS)
++        return sgpu_pm4_policy_fail(policy,10u,policy?policy->count:0u,(ns<<16)|(ni<<8)|nr);
+     bool wide=policy->vm_profile==SGPU_GRAPHICS_VM_WIDE;
+     uint32_t base=wide?SGPU_GRAPHICS_WIDE_VA:SGPU_RENDER_VA;
+     uint32_t end=base+(wide?SGPU_GRAPHICS_WIDE_BYTES:SGPU_RENDER_MAX_PAGES*SGPU_PAGE);
+     for (uint32_t i=0;i<ns;i++) {
+         if (!s[i].words || ((uintptr_t)s[i].words&3) || !s[i].bytes || s[i].bytes>SGPU_GRAPHICS_IB_BYTES ||
+             ((s[i].source_va|s[i].gpu_va|s[i].bytes)&3) || s[i].source_va>UINT32_MAX-s[i].bytes ||
+-            s[i].gpu_va>UINT32_MAX-s[i].bytes || (uintptr_t)s[i].words>UINTPTR_MAX-s[i].bytes ||
+-            s[i].source_va<base+SGPU_PAGE || s[i].gpu_va<base+SGPU_PAGE ||
+-            s[i].source_va+s[i].bytes>end || s[i].gpu_va+s[i].bytes>end) return false;
++            s[i].gpu_va>UINT32_MAX-s[i].bytes || (uintptr_t)s[i].words>UINTPTR_MAX-s[i].bytes)
++            return sgpu_pm4_policy_fail(policy,11u,s[i].gpu_va,s[i].bytes);
++        if (s[i].source_va<base+SGPU_PAGE || s[i].gpu_va<base+SGPU_PAGE ||
++            s[i].source_va+s[i].bytes>end || s[i].gpu_va+s[i].bytes>end)
++            return sgpu_pm4_policy_fail(policy,12u,s[i].gpu_va,end);
+         for (uint32_t j=0;j<ns;j++) {
+             if ((uint64_t)s[i].source_va<(uint64_t)s[j].gpu_va+s[j].bytes &&
+-                (uint64_t)s[j].gpu_va<(uint64_t)s[i].source_va+s[i].bytes) return false;
++                (uint64_t)s[j].gpu_va<(uint64_t)s[i].source_va+s[i].bytes)
++                return sgpu_pm4_policy_fail(policy,13u,s[i].source_va,s[j].gpu_va);
+             if (j<i && (((uint64_t)s[i].source_va<(uint64_t)s[j].source_va+s[j].bytes &&
+                     (uint64_t)s[j].source_va<(uint64_t)s[i].source_va+s[i].bytes) ||
+                 ((uint64_t)s[i].gpu_va<(uint64_t)s[j].gpu_va+s[j].bytes &&
+-                    (uint64_t)s[j].gpu_va<(uint64_t)s[i].gpu_va+s[i].bytes))) return false;
++                    (uint64_t)s[j].gpu_va<(uint64_t)s[i].gpu_va+s[i].bytes)))
++                return sgpu_pm4_policy_fail(policy,13u,s[i].gpu_va,s[j].gpu_va);
+             if (j<i && (uintptr_t)s[i].words<(uintptr_t)s[j].words+s[j].bytes &&
+-                (uintptr_t)s[j].words<(uintptr_t)s[i].words+s[i].bytes) return false;
++                (uintptr_t)s[j].words<(uintptr_t)s[i].words+s[i].bytes)
++                return sgpu_pm4_policy_fail(policy,13u,i,j);
+         }
+     }
+     for (uint32_t i=0;i<nr;i++) {
+         if (!r[i].handle || !r[i].bytes || r[i].gpu_va>UINT32_MAX-r[i].bytes ||
+             r[i].gpu_va<base+SGPU_PAGE || r[i].gpu_va+r[i].bytes>end ||
+-            (r[i].flags!=SGPU_GRAPHICS_RO && r[i].flags!=SGPU_GRAPHICS_RW)) return false;
++            (r[i].flags!=SGPU_GRAPHICS_RO && r[i].flags!=SGPU_GRAPHICS_RW))
++            return sgpu_pm4_policy_fail(policy,14u,r[i].gpu_va,(r[i].flags<<24)|(r[i].bytes&0xffffffu));
+         for (uint32_t j=0;j<i;j++)if(r[i].handle==r[j].handle ||
+             ((uint64_t)r[i].gpu_va<(uint64_t)r[j].gpu_va+r[j].bytes &&
+-             (uint64_t)r[j].gpu_va<(uint64_t)r[i].gpu_va+r[i].bytes))return false;
++             (uint64_t)r[j].gpu_va<(uint64_t)r[i].gpu_va+r[i].bytes))
++            return sgpu_pm4_policy_fail(policy,15u,r[i].handle,r[j].handle);
+         for (uint32_t j=0;j<ns;j++) if ((uint64_t)r[i].gpu_va<(uint64_t)s[j].gpu_va+s[j].bytes &&
+-            (uint64_t)s[j].gpu_va<(uint64_t)r[i].gpu_va+r[i].bytes) return false;
++            (uint64_t)s[j].gpu_va<(uint64_t)r[i].gpu_va+r[i].bytes)
++            return sgpu_pm4_policy_fail(policy,16u,r[i].gpu_va,s[j].gpu_va);
+     }
+     return true;
+ }
 diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
+index 22bad2a..83008d4 100644
 --- a/bsd/dev/santoni_gpu_pm4.h
 +++ b/bsd/dev/santoni_gpu_pm4.h
 @@ -5,7 +5,7 @@
@@ -878,6 +1027,7 @@ diff --git a/bsd/dev/santoni_gpu_pm4.h b/bsd/dev/santoni_gpu_pm4.h
  /* Private snapshots cover full command BOs; roots select execute intervals.
   * Preparation relocates command and explicitly approved immutable VS/FS state
 diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
+index 54764fc..09c4da9 100644
 --- a/bsd/dev/santoni_gpu_raster.c
 +++ b/bsd/dev/santoni_gpu_raster.c
 @@ -6,8 +6,21 @@
@@ -1487,6 +1637,7 @@ diff --git a/bsd/dev/santoni_gpu_raster.c b/bsd/dev/santoni_gpu_raster.c
      }
      return true;
 diff --git a/bsd/dev/santoni_gpu_raster.h b/bsd/dev/santoni_gpu_raster.h
+index c235a5f..ec63c7d 100644
 --- a/bsd/dev/santoni_gpu_raster.h
 +++ b/bsd/dev/santoni_gpu_raster.h
 @@ -18,12 +18,13 @@ struct sgpu_raster_context {
@@ -1507,7 +1658,29 @@ diff --git a/bsd/dev/santoni_gpu_raster.h b/bsd/dev/santoni_gpu_raster.h
  bool sgpu_raster_init(struct sgpu_raster_context *,const struct sgpu_graphics_range *,uint32_t);
  void sgpu_raster_policy(struct sgpu_raster_context *,struct sgpu_pm4_policy *);
  #endif
+diff --git a/bsd/dev/santoni_gpu_raster_batch.c b/bsd/dev/santoni_gpu_raster_batch.c
+index c4a90b4..e976a0e 100644
+--- a/bsd/dev/santoni_gpu_raster_batch.c
++++ b/bsd/dev/santoni_gpu_raster_batch.c
+@@ -6,7 +6,15 @@ static bool SGPU_RASTER_BATCH_FN sgpu_raster_batch_run(struct sgpu_raster_contex
+     const struct sgpu_graphics_command *roots,uint32_t ni,
+     const struct sgpu_graphics_range *ranges,uint32_t nr,bool prepare)
+ {
+-    if(profile>SGPU_GRAPHICS_VM_WIDE || !sgpu_raster_init(context,ranges,nr))return false;
++    if(context) {
++        context->error=0;context->fail_reg=0;context->fail_op=0;context->fail_info=0;
++    }
++    if(profile>SGPU_GRAPHICS_VM_WIDE || !sgpu_raster_init(context,ranges,nr)) {
++        if(context && !context->error) {
++            context->error=99u;context->fail_op=22u;context->fail_reg=profile;context->fail_info=nr;
++        }
++        return false;
++    }
+     struct sgpu_pm4_policy policy;sgpu_raster_policy(context,&policy);policy.vm_profile=profile;
+     return prepare?sgpu_pm4_prepare(&policy,snapshots,ns,roots,ni,ranges,nr):
+         sgpu_pm4_validate(&policy,snapshots,ns,roots,ni,ranges,nr);
 diff --git a/bsd/dev/santoni_gpu_raster_rules.h b/bsd/dev/santoni_gpu_raster_rules.h
+index 16ddc5d..dcdab10 100644
 --- a/bsd/dev/santoni_gpu_raster_rules.h
 +++ b/bsd/dev/santoni_gpu_raster_rules.h
 @@ -1,5 +1,5 @@
@@ -2640,9 +2813,10 @@ diff --git a/bsd/dev/santoni_gpu_raster_rules.h b/bsd/dev/santoni_gpu_raster_rul
 +static const uint16_t raster_needed_draw[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,137,138,139,141,142,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,208,209,210,211,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,256,257,318,319,350,366,367,368,369,370,371,372,373,374,375,376,377,378,394,402,403,404,405,406,407,408,409,410,411,412,413,414,415,416,417,418,419,420,421,422,423,424,425,426,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,447,448,449,450,451,452,453,454,455,456,457,458,459,460,461,462,463,464,465,466,467,468,469,470,471,472,473,474,475,476,477,478,479,480,481,482,483,484,485,486,487,488,489,490,491,492,493};
 +static const uint16_t raster_needed_clear[]={0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,20,29,30,31,36,37,38,39,40,41,42,47,48,49,50,51,52,53,60,61,62,63,64,67,68,69,70,71,74,75,76,77,78,81,82,83,84,85,88,89,90,91,92,95,96,97,98,99,102,103,104,105,106,109,110,111,112,113,126,127,128,129,130,132,139,140,141,142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,158,159,160,161,162,163,164,165,166,167,168,169,170,171,172,173,174,175,176,177,178,179,180,181,182,200,201,209,210,211,213,214,215,216,217,218,219,220,221,222,223,224,225,226,227,228,229,230,231,232,233,234,235,236,239,241,242,243,244,245,366,374,375,402,410,427,428,429,430,431,432,433,434,435,436,437,438,439,440,441,442,443,444,445,446,452,464,465,466,469,470,471,474,475,476,479,480,481,484,485,486,489,490,491};
 diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index 6c81442..afa1883 100644
 --- a/iokit/Kernel/arm/SantoniGraphics.cpp
 +++ b/iokit/Kernel/arm/SantoniGraphics.cpp
-@@ -187,10 +187,19 @@ static void __attribute__((noinline)) gfx_invalidate(void *,const void *address,
+@@ -187,10 +187,23 @@ static void __attribute__((noinline)) gfx_invalidate(void *,const void *address,
  static bool __attribute__((noinline)) gfx_prepare(void *,const sgpu_graphics_snapshot *s,uint32_t ns,const sgpu_graphics_command *r,
      uint32_t nr,const sgpu_graphics_range *ranges,uint32_t count)
  {
@@ -2658,13 +2832,17 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
 +            IOLog("SANTONI GPU: submit prepare reject #%u err=%u reg=0x%x op=0x%x info=0x%x draws=%u clears=%u\n",
 +                reject_logs,gfx.raster.error,gfx.raster.fail_reg,gfx.raster.fail_op,gfx.raster.fail_info,
 +                gfx.raster.draws,gfx.raster.clears);
++            IOLog("SANTONI GPU: submit meta ns=%u nr=%u ranges=%u prof=%u s0=[0x%x->0x%x %uB] r0=[0x%x %uB]\n",
++                ns,nr,count,gfx.policy.vm_profile,
++                ns?s[0].source_va:0u,ns?s[0].gpu_va:0u,ns?s[0].bytes:0u,
++                nr?r[0].gpu_va:0u,nr?r[0].bytes:0u);
 +        }
 +        return ok;
 +    }
      return sgpu_pm4_prepare(&gfx.policy,s,ns,r,nr,ranges,count);
  }
  static bool __attribute__((noinline)) gfx_validate_ibs(void *,const sgpu_graphics_snapshot *snapshots,uint32_t ns,
-@@ -199,8 +208,17 @@ static bool __attribute__((noinline)) gfx_validate_ibs(void *,const sgpu_graphic
+@@ -199,8 +212,17 @@ static bool __attribute__((noinline)) gfx_validate_ibs(void *,const sgpu_graphic
      /* EACH whole stream starts cold, including the second pass after cache
       * callbacks. Opt-out keeps the legacy default-refusing shader policy.
       * INFO[9] remains0 pending production/binary/runtime/hardware gates. */
@@ -2684,7 +2862,7 @@ diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGrap
      return sgpu_pm4_validate(&gfx.policy,snapshots,ns,roots,count,ranges,nr);
  }
  static bool __attribute__((noinline)) gfx_publish(void *,const sgpu_graphics_command *c,uint32_t count,uint32_t seq) {return sgpu_graphics_hw_publish(c,count,seq);}
-@@ -396,7 +414,16 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
+@@ -396,7 +418,16 @@ IOReturn SantoniGraphicsClient::externalMethod(uint32_t selector,IOExternalMetho
              sgpu_graphics_ib ibs[SGPU_GRAPHICS_IBS];for(unsigned i=0;i<request.ibs;i++)
                  ibs[i]={request.ib[i].handle,request.ib[i].offset,request.ib[i].bytes};
              uint32_t seq=sgpu_graphics_submit(&gfx.core,owner,ibs,request.ibs,request.handle,request.handles);
