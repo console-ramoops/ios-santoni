@@ -187,7 +187,7 @@ diff --git a/bsd/dev/santoni_gpu_ir3.c b/bsd/dev/santoni_gpu_ir3.c
 index b20a1cd..0a1cd00 100644
 --- a/bsd/dev/santoni_gpu_ir3.c
 +++ b/bsd/dev/santoni_gpu_ir3.c
-@@ -4,48 +4,80 @@
+@@ -4,48 +4,81 @@
  #define SGPU_IR3_FN __attribute__((noinline))
  #include "santoni_gpu_ir3_rules.h"
  #define IR3_MAX_INSTRUCTIONS 1024u
@@ -202,6 +202,7 @@ index b20a1cd..0a1cd00 100644
 -    uint64_t pending[4],borrowed[4];
 -    uint32_t alu_ready[IR3_SCALARS],sam_ready[IR3_SCALARS];
 +    uint64_t pending[2][4],borrowed[2][4],sfu_pending[2][4];
++    uint64_t pre_branch_pending[2][4],pre_branch_borrowed[2][4],pre_branch_sfu_pending[2][4];
 +    uint16_t alu_ready[2][IR3_SCALARS],sam_ready[2][IR3_SCALARS];
 +    uint8_t pred_defined;
 +    uint32_t max_branch_end;
@@ -223,7 +224,7 @@ index b20a1cd..0a1cd00 100644
 +    if(e && !e->reg_err) {e->reg_err=err;e->reg_d0=d0;e->reg_d1=d1;}
 +    return false;
 +}
-+enum access {READ_ALU,READ_SAM,WRITE_ALU,WRITE_SAM,WRITE_SFU};
++enum access {READ_ALU,READ_SAM,WRITE_ALU,WRITE_SAM,WRITE_SFU,READ_ALU_LATE};
 +static bool SGPU_IR3_FN sgpu_ir3_type_is_half(uint32_t type)
 +{
 +    return type==0u || type==2u || type==4u || type==6u || type==7u;
@@ -283,7 +284,7 @@ index b20a1cd..0a1cd00 100644
 -            if(r->steps<(access==READ_SAM?e->sam_ready[s]:e->alu_ready[s]))return false;
 -            if(!(r->written[s/64]&bit))r->input_reads[s/64]|=bit;
 +            if(!(defined[s/64]&bit))return sgpu_ir3_reg_fail(e,7u,(bank<<16)|s,access);
-+            uint32_t need=(access==READ_SAM?e->sam_ready[bank][s]:e->alu_ready[bank][s]);
++            uint32_t need=(access==READ_SAM?e->sam_ready[bank][s]:access==READ_ALU_LATE?(e->alu_ready[bank][s]>2u?e->alu_ready[bank][s]-2u:0u):e->alu_ready[bank][s]);
 +            if(r->steps<need)return sgpu_ir3_reg_fail(e,8u,(bank<<16)|s,(r->steps<<16)|need);
 +            if(!(written[s/64]&bit))input_reads[s/64]|=bit;
          }
@@ -296,7 +297,7 @@ index b20a1cd..0a1cd00 100644
      return true;
  }
  static bool SGPU_IR3_FN sgpu_ir3_constant(struct sgpu_ir3_result *r,const struct sgpu_ir3_limits *l,uint32_t scalar)
-@@ -55,127 +87,239 @@ static bool SGPU_IR3_FN sgpu_ir3_constant(struct sgpu_ir3_result *r,const struct
+@@ -55,127 +88,253 @@ static bool SGPU_IR3_FN sgpu_ir3_constant(struct sgpu_ir3_result *r,const struct
      if(r->constant_scalars<scalar+1)r->constant_scalars=scalar+1;
      return true;
  }
@@ -325,13 +326,13 @@ index b20a1cd..0a1cd00 100644
 +    return false;
  }
 -static bool SGPU_IR3_FN sgpu_ir3_src3(struct execution *e,const struct sgpu_ir3_limits *l,uint32_t value,uint32_t increment)
-+static bool SGPU_IR3_FN sgpu_ir3_src3(struct execution *e,const struct sgpu_ir3_limits *l,uint32_t bank,uint32_t value,uint32_t increment)
++static bool SGPU_IR3_FN sgpu_ir3_src3(struct execution *e,const struct sgpu_ir3_limits *l,uint32_t bank,uint32_t value,uint32_t increment,bool late)
  {
 -    /* ir3-cat3.xml: GPR may carry LAST bit10; direct constants use bit12
 -     * and must have bit11 clear. Addition is on decoded scalar indices,
 -     * never encoded words (which could wrap into relative/special banks). */
 -    if((value&0x1b00u)==0)return sgpu_ir3_reg(e,(value&255u)+increment,1,READ_ALU);
-+    if((value&0x1b00u)==0)return sgpu_ir3_reg(e,bank,(value&255u)+increment,1u,READ_ALU,false);
++    if((value&0x1b00u)==0)return sgpu_ir3_reg(e,bank,(value&255u)+increment,1u,late?READ_ALU_LATE:READ_ALU,false);
      return (value&0x1800u)==0x1000u && sgpu_ir3_constant(&e->r,l,(value&0x7ffu)+increment);
  }
  static bool SGPU_IR3_FN sgpu_ir3_pending(const struct execution *e)
@@ -349,7 +350,15 @@ index b20a1cd..0a1cd00 100644
 +static void SGPU_IR3_FN sgpu_ir3_synchronize(struct execution *e,bool sy,bool ss,uint32_t pc)
  {
 -    if(!words || ((uintptr_t)words&3) || !limits || !result || available<128 ||
-+    if(pc<e->max_branch_end)return;
++    if(e->max_branch_end && pc>=e->max_branch_end) {
++        for(unsigned b=0;b<2;b++)for(unsigned i=0;i<4;i++) {
++            e->pending[b][i]|=e->pre_branch_pending[b][i];
++            e->borrowed[b][i]|=e->pre_branch_borrowed[b][i];
++            e->sfu_pending[b][i]|=e->pre_branch_sfu_pending[b][i];
++            e->pre_branch_pending[b][i]=e->pre_branch_borrowed[b][i]=e->pre_branch_sfu_pending[b][i]=0;
++        }
++        e->max_branch_end=0;
++    }
 +    if(sy) {
 +        for(unsigned b=0;b<2;b++)for(unsigned i=0;i<4;i++)e->pending[b][i]=e->borrowed[b][i]=0;
 +        e->r.synchronizations++;
@@ -361,7 +370,7 @@ index b20a1cd..0a1cd00 100644
 +bool SGPU_IR3_FN sgpu_ir3_subset_diag(const uint32_t *words,uint32_t available,const struct sgpu_ir3_limits *limits,struct sgpu_ir3_result *result,struct sgpu_ir3_diag *diag)
 +{
 +    if(diag)*diag=(struct sgpu_ir3_diag){0};
-+    if(!words || ((uintptr_t)words&3) || available<8 || (available&7) || !limits || !result ||
++    if(!words || ((uintptr_t)words&3) || available<8 || !limits || !result ||
          limits->constant_scalars>2048 || limits->samplers>16 || limits->textures>16 ||
 -        limits->varying_scalars>128 || (limits->inputs[3]>>52))return false;
 +        limits->varying_scalars>128 || (limits->inputs[3]>>52))
@@ -421,6 +430,11 @@ index b20a1cd..0a1cd00 100644
 +                return sgpu_ir3_diag_fail(diag,9u,i,value,(uint32_t)off,count-i);
 +            if(rule->kind==IR3_BR && !sgpu_ir3_reg(&e,0u,IR3_PRED_FIRST+IR3_CAT0_COMP1(value),1u,READ_ALU,true))
 +                return sgpu_ir3_diag_fail(diag,10u,i,value,e.reg_err,e.reg_d0);
++            for(unsigned b=0;b<2;b++)for(unsigned j=0;j<4;j++) {
++                e.pre_branch_pending[b][j]|=e.pending[b][j];
++                e.pre_branch_borrowed[b][j]|=e.borrowed[b][j];
++                e.pre_branch_sfu_pending[b][j]|=e.sfu_pending[b][j];
++            }
 +            if(i+(uint32_t)off>e.max_branch_end)e.max_branch_end=i+(uint32_t)off;
              r->steps++;break;
 -        case IR3_MOV_GPR:
@@ -515,6 +529,7 @@ index b20a1cd..0a1cd00 100644
 +        case IR3_CAT3_FULL:
 +        case IR3_CAT3_HALF: {
 +            uint32_t repeat=IR3_CAT3_REPEAT(value),a=IR3_CAT3_SRC1_R(value),b=IR3_CAT3_SRC2_R(value),c=IR3_CAT3_SRC3_R(value),nops=0;
++            bool late_mad=(value&UINT64_C(0xe400000000000000))==UINT64_C(0x6000000000000000);
 +            if(!repeat && (a || b || c)) {
 +                if(c)return sgpu_ir3_diag_fail(diag,20u,i,value,a|(b<<1)|(c<<2),0u);
 +                nops=a|(b<<1);a=b=0;
@@ -523,9 +538,9 @@ index b20a1cd..0a1cd00 100644
 +            uint32_t sb=(rule->kind==IR3_CAT3_HALF)?1u:0u;
 +            uint32_t db=IR3_CAT3_DST_CONV(value)?(sb^1u):sb;
 +            for(uint32_t n=0;n<=repeat;n++) {
-+                if(!sgpu_ir3_src3(&e,limits,sb,IR3_CAT3_SRC1(value),a?n:0u) ||
++                if(!sgpu_ir3_src3(&e,limits,sb,IR3_CAT3_SRC1(value),a?n:0u,false) ||
 +                    !sgpu_ir3_reg(&e,sb,IR3_CAT3_SRC2(value)+(b?n:0u),1u,READ_ALU,false) ||
-+                    !sgpu_ir3_src3(&e,limits,sb,IR3_CAT3_SRC3(value),c?n:0u) ||
++                    !sgpu_ir3_src3(&e,limits,sb,IR3_CAT3_SRC3(value),c?n:0u,late_mad) ||
 +                    !sgpu_ir3_reg(&e,db,IR3_CAT3_DST(value)+n,1u,WRITE_ALU,false))
 +                    return sgpu_ir3_diag_fail(diag,21u,i,value,(e.reg_err<<24)|e.reg_d0,e.reg_d1);
 +                r->steps++;
