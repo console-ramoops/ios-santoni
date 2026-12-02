@@ -5,7 +5,9 @@
 #include "ui_surface.h"
 #define SGFX_UI_SLOTS 1036u
 #define SGFX_UI_CONTEXTS 32u
-#define SGFX_UI_TEXTURES 64u
+#define SGFX_UI_TEXTURES 512u
+#define SGFX_UI_TEXTURE_BUDGET (12u*1024u*1024u)
+#define SGFX_UI_TEXTURE_KEEP (8u*1024u*1024u)
 struct sgfx_ui_context;
 struct sgfx_ui_group;
 struct sgfx_ui_macro {void *context;void *dispatch[SGFX_UI_SLOTS];};
@@ -24,6 +26,8 @@ struct sgfx_ui_backend {
     bool (*select)(void *,uint32_t,bool,uint32_t *);
     bool (*restore)(void *,uint32_t,bool);
     struct sgfx_ui_transfer_ops transfer;
+    /* Optional LRU eviction hook (ported from ios-sweet_k6a texture budget). */
+    bool (*evict)(void *,uint32_t);
 };
 enum sgfx_ui_failure { SGFX_UI_OK,SGFX_UI_BIND,SGFX_UI_SURFACE,SGFX_UI_CAPACITY,
     SGFX_UI_TRANSFER,SGFX_UI_UNSUPPORTED };

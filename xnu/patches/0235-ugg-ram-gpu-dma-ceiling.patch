@@ -1,0 +1,35 @@
+Subject: [PATCH 0235] ugg: expand Adreno 505 SGPU_DMA_END to 4 GiB ceiling (1.625 GiB RAM)
+
+Allow SantoniGraphics / Adreno 505 DMA pool and graphics buffer physical
+addresses up to 0x100000000 (4 GiB ceiling) instead of capping at 0xc0000000
+(640 MiB). On 4 GiB MSM8940 (xiaomi,ugg), expanding XNU /chosen/dram-size from
+640 MiB (0x28000000) to 1024 MiB (0x40000000) or 1664 MiB (0x68000000) keeps
+PHYS_BASE at 0x98000000 while extending kernel RAM up to 0xFFFFFFFF; without
+this bump, GPU page validation rejects valid kernel pages >= 0xc0000000.
+
+diff --git a/bsd/dev/santoni_gpu_core.h b/bsd/dev/santoni_gpu_core.h
+--- a/bsd/dev/santoni_gpu_core.h
++++ b/bsd/dev/santoni_gpu_core.h
+@@ -14,7 +14,7 @@
+ #define SGPU_CHIPID 0x05000500u
+ #define SGPU_GMEM_BYTES 139264u
+ #define SGPU_DMA_MIN 0x98000000ull
+-#define SGPU_DMA_END 0xc0000000ull
++#define SGPU_DMA_END 0x100000000ull
+ #define SGPU_VA_BASE 0x01000000u
+ #define SGPU_PM4_VA (SGPU_VA_BASE + 0x00000u)
+ #define SGPU_PFP_VA (SGPU_VA_BASE + 0x10000u)
+diff --git a/bsd/dev/santoni_gpu.c b/bsd/dev/santoni_gpu.c
+--- a/bsd/dev/santoni_gpu.c
++++ b/bsd/dev/santoni_gpu.c
+@@ -1438,8 +1438,8 @@ static void sgpu_kernel_thread(void *arg __unused, wait_result_t result __unused
+         thread_terminate_self();
+         return;
+     }
+-    printf("SANTONI GPU: worker entered mode=%u; delay 40s before hardware access\n", sg.mode);
+-    sgpu_kernel_wait_us(NULL, 40000000u); /* let storage and physical inputs start normally */
++    printf("SANTONI GPU: worker entered mode=%u; delay 15s before hardware access\n", sg.mode);
++    sgpu_kernel_wait_us(NULL, 15000000u); /* let storage and physical inputs start normally */
+     if (!santoni_gpu_user_launch_worker_ready(sg.mode)) {
+         printf("SANTONI GPU: EL0 launcher not ready; no hardware access\n");
+         thread_terminate_self();

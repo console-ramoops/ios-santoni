@@ -117,7 +117,7 @@ def generate(layout,headers,symbols):
             unavailable.append(name);body='sgfx_ui_unsupported(context,'+str(index)+');'+fail
             # Keep exact signatures even when a function is unavailable.
             body=''.join('(void)'+n+';' for _typ,n in params)+body
-        functions.append('static '+result+' wrap_'+str(index)+'('+decl+') {'+bind+body+'}')
+        functions.append('static '+result+' wrap_'+str(index)+'('+decl+') {sgfx_ui_trace_slot('+str(index)+',"'+name+'");'+bind+body+'}')
         table.append('(void *)wrap_'+str(index))
     if missing_prototypes:raise ValueError('GLI prototypes require explicit adapters: '+','.join(sorted(missing_prototypes)))
     text='/* Generated typed GLI20H392 dispatch; not a hardware certificate. */\n#include "ui_dispatch.h"\n\n'

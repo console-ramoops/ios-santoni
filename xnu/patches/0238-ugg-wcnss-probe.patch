@@ -1,0 +1,1005 @@
+Subject: [PATCH 0238] ugg: add WCN3680 / Pronto Wi-Fi Stage-1 probe & Stage-2 TZ PAS firmware loader
+
+Adds bsd/dev/ugg_wcnss.c (gated by boot-arg uggwcnss, default 0) for
+xiaomi,ugg's WCN3680 / Pronto Wi-Fi subsystem (qcom,pronto@a21b000,
+wcnss_fw_region@8e300000 7 MiB, smem_region@86300000 1 MiB):
+  - uggwcnss=1: TZ SCM PAS_SUPPORTED query for PAS_ID_WCNSS (6)
+  - uggwcnss=2: Stage-1 + read-only Pronto PMU register dump
+  - uggwcnss=3: Stage-2 full TZ PAS firmware boot (loads wcnss.mdt + .bXX from
+                /usr/local/lib/wcnss_fw/, runs PAS_INIT_IMAGE + PAS_MEM_SETUP +
+                PAS_AUTH_AND_RESET, then verifies Pronto PMU + SMEM SMD channels)
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -123,6 +123,7 @@
+ bsd/dev/santoni_gpu_raster.c		standard
+ bsd/dev/santoni_gpu_raster_batch.c		standard
+ bsd/dev/ugg_usb.c			standard
++bsd/dev/ugg_wcnss.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -109,6 +109,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ extern "C" void santoni_gpu_start(void);
+ extern "C" void ugg_usb_start(void);
++extern "C" void ugg_wcnss_start(void);
+ #endif
+ 
+ kern_return_t
+@@ -118,6 +119,7 @@
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	santoni_gpu_start();
+ 	ugg_usb_start();
++	ugg_wcnss_start();
+ #endif
+ 
+ #if IOPOLLED_COREFILE
+diff --git a/bsd/dev/ugg_wcnss.c b/bsd/dev/ugg_wcnss.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/ugg_wcnss.c
+@@ -0,0 +1,959 @@
++/*
++ * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) WCN3680 / Pronto Wi-Fi bring-up.
++ *
++ * Boot-arg uggwcnss:
++ *   0 (default): disabled
++ *   1: Stage-1 TrustZone SCM PIL PAS_SUPPORTED query for PAS_ID_WCNSS (6)
++ *   2: Stage-1 + read-only Pronto PMU register dump (0x0a21b000)
++ *   3: Stage-2 full WCN3680 TZ PAS firmware boot:
++ *        - Reads /usr/local/lib/wcnss_fw/wcnss.mdt + wcnss.bXX
++ *        - Calls TZ PAS_INIT_IMAGE(6, mdt_pa) & PAS_MEM_SETUP(6, 0x8e300000, 0x700000)
++ *        - Loads relocatable ELF32 PT_LOAD segments into wcnss_fw_region@8e300000
++ *        - Calls TZ PAS_AUTH_AND_RESET(6) to release Pronto ARM9 Wi-Fi CPU
++ *        - Verifies Pronto PMU status & scans SMEM@0x86300000 for WCNSS_CTRL/WLAN_CTRL SMD
++ */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/fcntl.h>
++#include <sys/vnode.h>
++#include <sys/uio.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern vm_map_address_t pmap_map_bd(vm_map_address_t, vm_map_offset_t, vm_map_offset_t, vm_prot_t);
++extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++extern vnode_t rootvnode;
++void ugg_wcnss_start(void);
++
++#define UGG_SCM_INFO_FAST       0x82000601u
++#define UGG_SCM_PAS_INIT_IMAGE  0x02000201u
++#define UGG_SCM_PAS_MEM_SETUP   0x02000202u
++#define UGG_SCM_PAS_AUTH_RESET  0x02000205u
++#define UGG_SCM_PAS_SHUTDOWN    0x02000206u
++#define UGG_SCM_PAS_SUPPORTED   0x02000207u
++#define UGG_SCM_SMC64           0x40000000u
++#define UGG_PAS_ID_WCNSS        6u
++
++/* QCOM SCM arginfo encoding: nargs | (t0<<4) | (t1<<6) | (t2<<8) ...
++ * VAL=0, RO=1, RW=2 */
++#define UGG_SCM_ARGS1(t0)              (1u | ((uint32_t)(t0) << 4))
++#define UGG_SCM_ARGS2(t0, t1)          (2u | ((uint32_t)(t0) << 4) | ((uint32_t)(t1) << 6))
++#define UGG_SCM_ARGS3(t0, t1, t2)      (3u | ((uint32_t)(t0) << 4) | ((uint32_t)(t1) << 6) | ((uint32_t)(t2) << 8))
++
++#define UGG_GCC_CRYPTO_PA       0x01816000u
++#define UGG_GCC_VOTE_PA         0x01845000u
++#define UGG_PRONTO_PA           0x0a21b000u
++#define UGG_PRONTO_SIZE         0x3000u
++#define UGG_WCNSS_FW_PA         0x8e300000u
++#define UGG_WCNSS_FW_SIZE       0x00700000u
++#define UGG_SMEM_PA             0x86300000u
++#define UGG_SMEM_SIZE           0x00100000u
++
++#define UGG_WCNSS_FW_DIR        "/usr/local/lib/wcnss_fw"
++#define UGG_MDT_BUF_SIZE        0x4000u
++#define UGG_CHUNK_SIZE          0x10000u
++
++struct ugg_elf32_hdr {
++	uint8_t  e_ident[16];
++	uint16_t e_type;
++	uint16_t e_machine;
++	uint32_t e_version;
++	uint32_t e_entry;
++	uint32_t e_phoff;
++	uint32_t e_shoff;
++	uint32_t e_flags;
++	uint16_t e_ehsize;
++	uint16_t e_phentsize;
++	uint16_t e_phnum;
++	uint16_t e_shentsize;
++	uint16_t e_shnum;
++	uint16_t e_shstrndx;
++};
++
++struct ugg_elf32_phdr {
++	uint32_t p_type;
++	uint32_t p_offset;
++	uint32_t p_vaddr;
++	uint32_t p_paddr;
++	uint32_t p_filesz;
++	uint32_t p_memsz;
++	uint32_t p_flags;
++	uint32_t p_align;
++};
++
++static bool ugg_wcnss_started;
++static int ugg_wcnss_mode;
++static int ugg_wcnss_sleep_chan;
++
++static void
++ugg_wcnss_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&ugg_wcnss_sleep_chan, THREAD_UNINT, deadline);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++ugg_smc_call(uint64_t frame[8])
++{
++	register uint64_t x0 __asm__("x0") = frame[0];
++	register uint64_t x1 __asm__("x1") = frame[1];
++	register uint64_t x2 __asm__("x2") = frame[2];
++	register uint64_t x3 __asm__("x3") = frame[3];
++	register uint64_t x4 __asm__("x4") = frame[4];
++	register uint64_t x5 __asm__("x5") = frame[5];
++	register uint64_t x6 __asm__("x6") = frame[6];
++	__asm__ volatile("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
++	    :
++	    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	frame[0] = x0; frame[1] = x1; frame[2] = x2; frame[3] = x3;
++	frame[4] = x4; frame[5] = x5; frame[6] = x6;
++}
++
++static int32_t
++ugg_scm_call_retry(bool use64, uint32_t fn, uint32_t arginfo,
++    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t *r1_out)
++{
++	uint64_t f[8];
++	bzero(f, sizeof(f));
++	f[0] = fn | (use64 ? UGG_SCM_SMC64 : 0u);
++	f[1] = arginfo;
++	f[2] = a0;
++	f[3] = a1;
++	f[4] = a2;
++	for (unsigned i = 0; i < 64; i++) {
++		ugg_smc_call(f);
++		int32_t rc = (int32_t)(uint32_t)f[0];
++		if (rc != 1) {
++			if (r1_out != NULL) {
++				*r1_out = f[1];
++			}
++			return rc;
++		}
++		/* Interrupted by FIQ/IRQ: resume with session token in f[6] */
++		f[0] = fn | (use64 ? UGG_SCM_SMC64 : 0u);
++		f[1] = arginfo;
++		f[2] = a0;
++		f[3] = a1;
++		f[4] = a2;
++	}
++	return 1;
++}
++
++/* Word-aligned copies into Device-nGnRnE ml_io_map() window */
++static void
++ugg_io_copy_in(vm_offset_t dst, const uint8_t *src, uint32_t len)
++{
++	uint32_t i = 0;
++	while (i + 4u <= len && ((dst + i) & 3u) == 0) {
++		uint32_t w;
++		memcpy(&w, src + i, 4);
++		*(volatile uint32_t *)(dst + i) = w;
++		i += 4u;
++	}
++	while (i < len) {
++		*(volatile uint8_t *)(dst + i) = src[i];
++		i++;
++	}
++}
++
++static void
++ugg_io_zero(vm_offset_t dst, uint32_t len)
++{
++	uint32_t i = 0;
++	while (i < len && ((dst + i) & 3u) != 0) {
++		*(volatile uint8_t *)(dst + i) = 0;
++		i++;
++	}
++	while (i + 4u <= len) {
++		*(volatile uint32_t *)(dst + i) = 0;
++		i += 4u;
++	}
++	while (i < len) {
++		*(volatile uint8_t *)(dst + i) = 0;
++		i++;
++	}
++}
++
++static int
++ugg_read_file_buf(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len)
++{
++	vfs_context_t ctx = vfs_context_create(NULL);
++	if (ctx == NULL) {
++		return ENOMEM;
++	}
++	vnode_t vp = NULLVP;
++	int err = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++	if (err != 0) {
++		vfs_context_rele(ctx);
++		return err;
++	}
++	int resid = 0;
++	err = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max_len, 0, UIO_SYSSPACE, 0,
++	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++	(void)vnode_close(vp, FREAD, ctx);
++	vfs_context_rele(ctx);
++	if (err == 0 && out_len != NULL) {
++		*out_len = max_len - (uint32_t)resid;
++	}
++	return err;
++}
++
++/* Qualcomm MSM8940 SMEM ($TOC + legacy) & SMD (edge 6 = APPS<->WCNSS) */
++#define UGG_APCS_IPC_PA         0x0b011000u
++#define UGG_WCNSS_IPC_BIT       17u             /* DTB /soc/smd/wcnss qcom,ipc = 0x11 */
++#define UGG_SMD_EDGE_WCNSS      6u              /* DTB qcom,smd-edge = 6 */
++#define UGG_SMEM_HOST_APPS      0u
++#define UGG_SMEM_HOST_WCNSS     4u              /* DTB qcom,remote-pid = 4 */
++#define UGG_SMEM_HOST_GLOBAL    0xfffeu
++#define UGG_SMEM_TOC_OFF        0xd0u
++#define UGG_SMEM_PTABLE_OFF     (UGG_SMEM_SIZE - 0x1000u)
++#define UGG_SMEM_PTABLE_MAGIC   0x434f5424u     /* "$TOC" */
++#define UGG_SMEM_PART_MAGIC     0x54525024u     /* "$PRT" */
++#define UGG_SMEM_PRIV_CANARY    0xa5a5u
++
++static vm_offset_t ugg_smem_va;
++static vm_offset_t ugg_ipc_va;
++
++static inline uint32_t
++w_rd32(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb ish" ::: "memory");
++	return v;
++}
++
++static inline void
++w_wr32(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dmb ish" ::: "memory");
++}
++
++static vm_offset_t
++ugg_smem_find_in_part(vm_offset_t sm, uint32_t part_off, uint32_t part_sz,
++    uint16_t want_h0, uint16_t want_h1, uint32_t item, uint32_t *out_sz)
++{
++	if (part_off == 0 || part_sz < 64u || (uint64_t)part_off + part_sz > UGG_SMEM_SIZE) {
++		return 0;
++	}
++	vm_offset_t p = sm + part_off;
++	if (w_rd32(p, 0) != UGG_SMEM_PART_MAGIC) {
++		return 0;
++	}
++	uint32_t hosts = w_rd32(p, 4);
++	uint16_t h0 = (uint16_t)(hosts & 0xffffu);
++	uint16_t h1 = (uint16_t)(hosts >> 16);
++	if (!((h0 == want_h0 && h1 == want_h1) || (h0 == want_h1 && h1 == want_h0))) {
++		return 0;
++	}
++	uint32_t psz = w_rd32(p, 8);
++	uint32_t fre = w_rd32(p, 12);
++	if (psz != part_sz || fre > psz) {
++		return 0;
++	}
++	uint32_t off = 32u;
++	while (off + 16u <= fre && off + 16u <= psz) {
++		uint32_t w0 = w_rd32(p, off);
++		uint16_t canary = (uint16_t)(w0 & 0xffffu);
++		uint16_t id = (uint16_t)(w0 >> 16);
++		if (canary != UGG_SMEM_PRIV_CANARY) {
++			break;
++		}
++		uint32_t sz = w_rd32(p, off + 4);
++		uint32_t pad = w_rd32(p, off + 8);
++		uint16_t pdata = (uint16_t)(pad & 0xffffu);
++		uint16_t phdr = (uint16_t)(pad >> 16);
++		if (id == item && sz >= pdata && off + 16u + phdr + sz <= psz) {
++			if (out_sz != NULL) *out_sz = sz - pdata;
++			return p + off + 16u + phdr;
++		}
++		if (16u + phdr + sz == 0) break;
++		off += 16u + phdr + sz;
++	}
++	return 0;
++}
++
++static vm_offset_t
++ugg_smem_get(uint32_t item, uint32_t *out_sz)
++{
++	if (ugg_smem_va == 0) return 0;
++	vm_offset_t pt = ugg_smem_va + UGG_SMEM_PTABLE_OFF;
++	if (w_rd32(pt, 0) == UGG_SMEM_PTABLE_MAGIC) {
++		uint32_t n = w_rd32(pt, 8);
++		if (n > 32u) n = 32u;
++		/* 1. Try APPS<->WCNSS private partition (0, 4) first, then global (0xfffe, 0xfffe) */
++		for (int pass = 0; pass < 2; pass++) {
++			uint16_t wh0 = (pass == 0) ? UGG_SMEM_HOST_APPS : UGG_SMEM_HOST_GLOBAL;
++			uint16_t wh1 = (pass == 0) ? UGG_SMEM_HOST_WCNSS : UGG_SMEM_HOST_GLOBAL;
++			for (uint32_t i = 0; i < n; i++) {
++				vm_offset_t e = pt + 32u + 48u * i;
++				uint32_t off = w_rd32(e, 0);
++				uint32_t sz = w_rd32(e, 4);
++				vm_offset_t hit = ugg_smem_find_in_part(ugg_smem_va, off, sz, wh0, wh1, item, out_sz);
++				if (hit != 0) return hit;
++			}
++		}
++	}
++	/* 2. Fallback to legacy global TOC at +0xd0 */
++	if (item < 512u) {
++		vm_offset_t te = ugg_smem_va + UGG_SMEM_TOC_OFF + 16u * item;
++		uint32_t alloc = w_rd32(te, 0);
++		uint32_t off = w_rd32(te, 4);
++		uint32_t sz = w_rd32(te, 8);
++		uint32_t aux = w_rd32(te, 12) & ~3u;
++		if (alloc && sz && (aux == 0 || aux == UGG_SMEM_PA) &&
++		    (uint64_t)off + sz <= UGG_SMEM_SIZE) {
++			if (out_sz != NULL) *out_sz = sz;
++			return ugg_smem_va + off;
++		}
++	}
++	return 0;
++}
++
++static void
++ugg_wcnss_ring_doorbell(void)
++{
++	if (ugg_ipc_va != 0) {
++		w_wr32(ugg_ipc_va, 0x08u, 1u << UGG_WCNSS_IPC_BIT);
++	}
++}
++
++static void
++ugg_smd_write_ring(vm_offset_t fifo, uint32_t fsz, uint32_t *head, const void *src, uint32_t len)
++{
++	const uint8_t *p = (const uint8_t *)src;
++	uint32_t h = *head;
++	for (uint32_t i = 0; i < len; i++) {
++		*(volatile uint8_t *)(fifo + h) = p[i];
++		if (++h >= fsz) h = 0;
++	}
++	__asm__ volatile("dmb ish" ::: "memory");
++	*head = h;
++}
++
++static void
++ugg_smd_read_ring(vm_offset_t fifo, uint32_t fsz, uint32_t *tail, void *dst, uint32_t len)
++{
++	uint8_t *p = (uint8_t *)dst;
++	uint32_t t = *tail;
++	for (uint32_t i = 0; i < len; i++) {
++		p[i] = *(volatile uint8_t *)(fifo + t);
++		if (++t >= fsz) t = 0;
++	}
++	__asm__ volatile("dmb ish" ::: "memory");
++	*tail = t;
++}
++
++struct ugg_smd_chan {
++	const char *name;
++	vm_offset_t txinfo, rxinfo, txfifo, rxfifo;
++	uint32_t half_fifo, tail_off, head_off;
++	bool word_info;
++};
++
++static bool
++ugg_smd_open_chan(struct ugg_smd_chan *ch, const char *name,
++    vm_offset_t info, vm_offset_t fifo, uint32_t fsz, bool word_info)
++{
++	uint32_t half = word_info ? 44u : 20u;
++	ch->name = name;
++	ch->word_info = word_info;
++	ch->tail_off = word_info ? 36u : 12u;
++	ch->head_off = word_info ? 40u : 16u;
++	ch->txinfo = info;
++	ch->rxinfo = info + half;
++	ch->half_fifo = fsz / 2u;
++	ch->txfifo = fifo;
++	ch->rxfifo = fifo + ch->half_fifo;
++
++	printf("UGG WCNSS: %s info=0x%lx fifo=0x%lx half_fifo=%u word=%u tx_st=%u rx_st=%u\n",
++	    name, (unsigned long)info, (unsigned long)fifo, ch->half_fifo,
++	    word_info ? 1u : 0u, w_rd32(ch->txinfo, 0), w_rd32(ch->rxinfo, 0));
++
++	w_wr32(ch->txinfo, ch->tail_off, 0);
++	w_wr32(ch->txinfo, ch->head_off, 0);
++	w_wr32(ch->txinfo, 0, 1u); /* SMD_OPENING */
++	for (uint32_t f = 0; f < 8u; f++) {
++		uint32_t val = (f == 0 || f == 1 || f == 2 || f == 6) ? 1u : 0u; /* DSR,CTS,CD,fSTATE */
++		if (word_info) w_wr32(ch->txinfo, 4u + 4u * f, val);
++		else *(volatile uint8_t *)(ch->txinfo + 4u + f) = (uint8_t)val;
++	}
++	ugg_wcnss_ring_doorbell();
++
++	uint32_t rx_st = 0;
++	for (unsigned ms = 0; ms < 2000; ms += 10) {
++		rx_st = w_rd32(ch->rxinfo, 0);
++		if (rx_st == 1u || rx_st == 2u) break;
++		ugg_wcnss_sleep_ms(10);
++	}
++	w_wr32(ch->txinfo, 0, 2u); /* SMD_OPENED */
++	if (word_info) w_wr32(ch->txinfo, 4u + 4u * 6u, 1u);
++	else *(volatile uint8_t *)(ch->txinfo + 4u + 6u) = 1u;
++	ugg_wcnss_ring_doorbell();
++
++	for (unsigned ms = 0; ms < 2000; ms += 10) {
++		rx_st = w_rd32(ch->rxinfo, 0);
++		if (rx_st == 2u) break;
++		ugg_wcnss_sleep_ms(10);
++	}
++	if (word_info) w_wr32(ch->rxinfo, 4u + 4u * 6u, 0u);
++	else *(volatile uint8_t *)(ch->rxinfo + 4u + 6u) = 0u;
++	printf("UGG WCNSS: %s open tx_st=%u rx_st=%u (tx h=%u t=%u rx h=%u t=%u)\n",
++	    name, w_rd32(ch->txinfo, 0), w_rd32(ch->rxinfo, 0),
++	    w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++	    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off));
++	return w_rd32(ch->rxinfo, 0) == 2u;
++}
++
++static bool
++ugg_smd_send_pkt(const struct ugg_smd_chan *ch, const void *hdr, uint32_t hlen,
++    const void *data, uint32_t dlen)
++{
++	uint32_t total = hlen + dlen;
++	uint32_t shdr[5] = { total, 0u, 0u, 0u, 0u };
++	bool space = false;
++	for (unsigned w = 0; w < 1000; w++) {
++		uint32_t th = w_rd32(ch->txinfo, ch->head_off);
++		uint32_t tt = w_rd32(ch->txinfo, ch->tail_off);
++		uint32_t used = (th >= tt) ? (th - tt) : (ch->half_fifo - tt + th);
++		if (ch->half_fifo - used > 20u + total + 4u) {
++			space = true;
++			break;
++		}
++		ugg_wcnss_sleep_ms(5);
++	}
++	if (!space) {
++		uint32_t th = w_rd32(ch->txinfo, ch->head_off);
++		uint32_t tt = w_rd32(ch->txinfo, ch->tail_off);
++		printf("UGG WCNSS: %s tx full (th=%u tt=%u len=%u)\n", ch->name, th, tt, total);
++		return false;
++	}
++	uint32_t head = w_rd32(ch->txinfo, ch->head_off);
++	ugg_smd_write_ring(ch->txfifo, ch->half_fifo, &head, shdr, sizeof(shdr));
++	if (hlen > 0) ugg_smd_write_ring(ch->txfifo, ch->half_fifo, &head, hdr, hlen);
++	if (dlen > 0) ugg_smd_write_ring(ch->txfifo, ch->half_fifo, &head, data, dlen);
++	w_wr32(ch->txinfo, ch->head_off, head);
++	if (ch->word_info) w_wr32(ch->txinfo, 4u + 4u * 4u, 1u); /* fHEAD */
++	else *(volatile uint8_t *)(ch->txinfo + 4u + 4u) = 1u;
++	ugg_wcnss_ring_doorbell();
++	return true;
++}
++
++static uint32_t
++ugg_smd_recv_pkt(const struct ugg_smd_chan *ch, uint8_t *buf, uint32_t cap, unsigned timeout_ms)
++{
++	for (unsigned ms = 0; ms < timeout_ms; ms += 10) {
++		uint32_t rhead = w_rd32(ch->rxinfo, ch->head_off);
++		uint32_t rtail = w_rd32(ch->rxinfo, ch->tail_off);
++		uint32_t avail = (rhead >= rtail) ? (rhead - rtail) : (ch->half_fifo - rtail + rhead);
++		if (avail >= 20u) {
++			uint32_t rhdr[5];
++			ugg_smd_read_ring(ch->rxfifo, ch->half_fifo, &rtail, rhdr, sizeof(rhdr));
++			uint32_t plen = rhdr[0];
++			if (plen > 0 && avail >= 20u + plen) {
++				uint32_t to_read = (plen < cap) ? plen : cap;
++				ugg_smd_read_ring(ch->rxfifo, ch->half_fifo, &rtail, buf, to_read);
++				for (uint32_t k = to_read; k < plen; k++) {
++					if (++rtail >= ch->half_fifo) rtail = 0;
++				}
++				w_wr32(ch->rxinfo, ch->tail_off, rtail);
++				if (ch->word_info) w_wr32(ch->rxinfo, 4u + 4u * 5u, 1u); /* fTAIL */
++				else *(volatile uint8_t *)(ch->rxinfo + 4u + 5u) = 1u;
++				ugg_wcnss_ring_doorbell();
++				return plen;
++			}
++		}
++		ugg_wcnss_sleep_ms(10);
++	}
++	return 0;
++}
++
++static bool
++ugg_wcnss_ctrl_setup(struct ugg_smd_chan *ch)
++{
++	/* Linux drivers/soc/qcom/wcnss_ctrl.c:
++	 * struct wcnss_msg_hdr { u32 type; u32 len; } (8 bytes!)
++	 * WCNSS_VERSION_REQ     = 0x01000000, WCNSS_VERSION_RESP     = 0x01000001
++	 * WCNSS_DOWNLOAD_NV_REQ = 0x01000002, WCNSS_DOWNLOAD_NV_RESP = 0x01000003 */
++	uint32_t ver_req[2] = { 0x01000000u, 8u };
++	ugg_smd_send_pkt(ch, ver_req, sizeof(ver_req), NULL, 0);
++
++	uint8_t pbuf[64];
++	uint32_t plen = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 3000);
++	if (plen == 0) {
++		printf("UGG WCNSS: WCNSS_CTRL rx timeout (tx h=%u t=%u rx h=%u t=%u rx_st=%u)\n",
++		    w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++		    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off),
++		    w_rd32(ch->rxinfo, 0));
++		return false;
++	}
++	uint32_t rtype = 0, rlen = 0;
++	if (plen >= 8u) {
++		memcpy(&rtype, pbuf, 4);
++		memcpy(&rlen, pbuf + 4, 4);
++	}
++	printf("UGG WCNSS: VERSION_RSP len=%u type=0x%08x hdrlen=%u ver=%u.%u.%u.%u\n",
++	    plen, rtype, rlen,
++	    (plen > 8) ? pbuf[8] : 0u, (plen > 9) ? pbuf[9] : 0u,
++	    (plen > 10) ? pbuf[10] : 0u, (plen > 11) ? pbuf[11] : 0u);
++
++	/* Stage 3b: Download WCNSS_qcom_wlan_nv.bin via WCNSS_DOWNLOAD_NV_REQ (0x01000002).
++	 * Header is 16 bytes: { u32 type, u32 len, u16 seq, u16 last, u32 frag_size }. */
++	uint8_t *nv = kalloc_data(65536u, Z_WAITOK);
++	if (nv == NULL) return false;
++	char nv_path[96];
++	snprintf(nv_path, sizeof(nv_path), "%s/WCNSS_qcom_wlan_nv.bin", UGG_WCNSS_FW_DIR);
++	uint32_t nv_len = 0;
++	bool nv_ok = false;
++	if (ugg_read_file_buf(nv_path, nv, 65536u, &nv_len) == 0 && nv_len > 0) {
++		const uint8_t *p = nv;
++		uint32_t rem = nv_len;
++		uint16_t frag = 0;
++		uint8_t last_status = 0xffu;
++		while (rem > 0) {
++			uint32_t chunk = (rem > 3072u) ? 3072u : rem;
++			uint16_t is_last = (rem <= 3072u) ? 1u : 0u;
++			uint32_t msg_len = 16u + chunk;
++			uint8_t nhdr[16];
++			uint32_t t = 0x01000002u;
++			memcpy(nhdr + 0, &t, 4);
++			memcpy(nhdr + 4, &msg_len, 4);
++			memcpy(nhdr + 8, &frag, 2);
++			memcpy(nhdr + 10, &is_last, 2);
++			memcpy(nhdr + 12, &chunk, 4);
++			if (!ugg_smd_send_pkt(ch, nhdr, sizeof(nhdr), p, chunk)) {
++				printf("UGG WCNSS: NV_DOWNLOAD tx failed frag=%u\n", frag);
++				break;
++			}
++			p += chunk;
++			rem -= chunk;
++			frag++;
++		}
++		if (rem == 0) {
++			uint32_t r = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 5000);
++			if (r >= 9u) {
++				uint32_t dt = 0, dl = 0;
++				memcpy(&dt, pbuf + 0, 4);
++				memcpy(&dl, pbuf + 4, 4);
++				last_status = pbuf[8];
++				printf("UGG WCNSS: NV_DOWNLOAD_RSP len=%u type=0x%08x hdrlen=%u status=%u\n",
++				    r, dt, dl, last_status);
++				nv_ok = (dt == 0x01000003u);
++			} else {
++				printf("UGG WCNSS: NV_DOWNLOAD rsp timeout (r=%u tx h=%u t=%u rx h=%u t=%u)\n",
++				    r, w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++				    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off));
++			}
++		}
++		printf("UGG WCNSS: NV_DOWNLOAD %s (%u B in %u frags, status=%u)\n",
++		    nv_ok ? "OK" : "FAILED", nv_len, frag, last_status);
++		if (nv_ok && last_status == 2u) {
++			uint32_t cbc = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 5000);
++			uint32_t ct = 0;
++			if (cbc >= 8u) memcpy(&ct, pbuf, 4);
++			printf("UGG WCNSS: CBC msg len=%u type=0x%08x\n", cbc, ct);
++		}
++	}
++	kfree_data(nv, 65536u);
++	return nv_ok;
++}
++
++static void
++ugg_wlan_ctrl_start(struct ugg_smd_chan *ch)
++{
++	/* Stage 3c: Linux drivers/net/wireless/ath/wcn36xx/hal.h:
++	 * wcn36xx_hal_msg_header { u16 msg_type=0, u16 msg_version=0, u32 len=16 }
++	 * wcn36xx_hal_mac_start_parameters { u32 driver_type=0, u32 cfg_len=0 } */
++	uint32_t start_req[4] = { 0x00000000u, 16u, 0u, 0u };
++	ugg_smd_send_pkt(ch, start_req, sizeof(start_req), NULL, 0);
++
++	uint8_t pbuf[64];
++	uint32_t plen = ugg_smd_recv_pkt(ch, pbuf, sizeof(pbuf), 3000);
++	if (plen >= 12u) {
++		uint16_t mtype = 0, mver = 0, status = 0;
++		uint32_t mlen = 0;
++		memcpy(&mtype, pbuf + 0, 2);
++		memcpy(&mver, pbuf + 2, 2);
++		memcpy(&mlen, pbuf + 4, 4);
++		memcpy(&status, pbuf + 8, 2);
++		printf("UGG WCNSS: HAL_START_RSP len=%u type=%u ver=%u hdrlen=%u status=%u stas=%u bss=%u!\n",
++		    plen, mtype, mver, mlen, status,
++		    (plen > 10) ? pbuf[10] : 0u, (plen > 11) ? pbuf[11] : 0u);
++	} else {
++		printf("UGG WCNSS: HAL_START_RSP timeout (len=%u tx h=%u t=%u rx h=%u t=%u)\n",
++		    plen, w_rd32(ch->txinfo, ch->head_off), w_rd32(ch->txinfo, ch->tail_off),
++		    w_rd32(ch->rxinfo, ch->head_off), w_rd32(ch->rxinfo, ch->tail_off));
++	}
++}
++
++static void
++ugg_scan_smem_smd(void)
++{
++	if (ugg_smem_va == 0) {
++		printf("UGG WCNSS: SMEM not mapped\n");
++		return;
++	}
++	vm_offset_t pt = ugg_smem_va + UGG_SMEM_PTABLE_OFF;
++	printf("UGG WCNSS: SMEM@0x%x ptable=0x%08x n=%u\n",
++	    UGG_SMEM_PA, w_rd32(pt, 0), w_rd32(pt, 8));
++
++	static const struct { uint32_t alloc, info, fifo; bool word; } tbls[2] = {
++		{ 13u,  14u,  338u, false },
++		{ 266u, 138u, 202u, true  },
++	};
++	vm_offset_t ctrl_info = 0, ctrl_fifo = 0, wlan_info = 0, wlan_fifo = 0;
++	uint32_t ctrl_fsz = 0, wlan_fsz = 0;
++	bool ctrl_word = false, wlan_word = false;
++	unsigned found_wcnss = 0;
++
++	for (unsigned t = 0; t < 2; t++) {
++		uint32_t asz = 0;
++		vm_offset_t a = ugg_smem_get(tbls[t].alloc, &asz);
++		if (a == 0 || asz < 32u) continue;
++		uint32_t nent = asz / 32u;
++		if (nent > 64u) nent = 64u;
++		for (uint32_t i = 0; i < nent; i++) {
++			vm_offset_t e = a + 32u * i;
++			char name[21];
++			for (int c = 0; c < 20; c++) name[c] = (char)*(volatile uint8_t *)(e + c);
++			name[20] = '\0';
++			if (name[0] == '\0') continue;
++			uint32_t cid = w_rd32(e, 20);
++			uint32_t flags = w_rd32(e, 24);
++			uint32_t edge = flags & 0xffu;
++			if (edge == UGG_SMD_EDGE_WCNSS) {
++				found_wcnss++;
++				printf("UGG WCNSS: SMD edge=6 tbl=%u ch='%s' cid=%u flags=0x%08x\n",
++				    t, name, cid, flags);
++				if (strcmp(name, "WCNSS_CTRL") == 0 && ctrl_info == 0) {
++					ctrl_info = ugg_smem_get(tbls[t].info + cid, NULL);
++					ctrl_fifo = ugg_smem_get(tbls[t].fifo + cid, &ctrl_fsz);
++					ctrl_word = tbls[t].word;
++				} else if (strcmp(name, "WLAN_CTRL") == 0 && wlan_info == 0) {
++					wlan_info = ugg_smem_get(tbls[t].info + cid, NULL);
++					wlan_fifo = ugg_smem_get(tbls[t].fifo + cid, &wlan_fsz);
++					wlan_word = tbls[t].word;
++				}
++			}
++		}
++	}
++	printf("UGG WCNSS: total edge-6 SMD channels found=%u\n", found_wcnss);
++	struct ugg_smd_chan ctrl_ch, wlan_ch;
++	if (ctrl_info != 0 && ctrl_fifo != 0 && ctrl_fsz >= 256u &&
++	    ugg_smd_open_chan(&ctrl_ch, "WCNSS_CTRL", ctrl_info, ctrl_fifo, ctrl_fsz, ctrl_word)) {
++		if (ugg_wcnss_ctrl_setup(&ctrl_ch) && wlan_info != 0 && wlan_fifo != 0 && wlan_fsz >= 256u) {
++			if (ugg_smd_open_chan(&wlan_ch, "WLAN_CTRL", wlan_info, wlan_fifo, wlan_fsz, wlan_word)) {
++				ugg_wlan_ctrl_start(&wlan_ch);
++			}
++		}
++	}
++}
++
++static void
++ugg_wcnss_boot_pas(bool use64)
++{
++	/* Wait for rootfs to mount /usr/local/lib/wcnss_fw/wcnss.mdt */
++	char mdt_path[96];
++	snprintf(mdt_path, sizeof(mdt_path), "%s/wcnss.mdt", UGG_WCNSS_FW_DIR);
++
++	vm_offset_t mdt_va = 0;
++	if (kmem_alloc_contig(kernel_map, &mdt_va, UGG_MDT_BUF_SIZE, 0xfffu, 0, 0,
++	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("UGG WCNSS: MDT DMA alloc failed\n");
++		return;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)mdt_va);
++	uint64_t mdt_pa = ptoa_64(pn);
++	if (mdt_pa == 0 || mdt_pa >= 0x100000000ull) {
++		printf("UGG WCNSS: invalid MDT pa 0x%llx\n", (unsigned long long)mdt_pa);
++		return;
++	}
++
++	/* Map SMEM (0x86300000) & APCS IPC (0x0b011000) early before 7 MiB fw_va */
++	ugg_smem_va = ml_io_map(UGG_SMEM_PA, UGG_SMEM_SIZE);
++	ugg_ipc_va = ml_io_map(UGG_APCS_IPC_PA, 0x1000u);
++	printf("UGG WCNSS: mapped SMEM=0x%lx IPC=0x%lx\n",
++	    (unsigned long)ugg_smem_va, (unsigned long)ugg_ipc_va);
++
++	/* Wait for emmcroot0 to mount (rootvnode != NULLVP) before any vnode_open */
++	for (unsigned sec = 0; sec < 45 && rootvnode == NULLVP; sec++) {
++		ugg_wcnss_sleep_ms(1000);
++	}
++	if (rootvnode == NULLVP) {
++		printf("UGG WCNSS: timed out waiting for rootvnode\n");
++		return;
++	}
++	/* Give launchd mount-phase-1 + sweetlog 15s to settle */
++	ugg_wcnss_sleep_ms(15000);
++	printf("UGG WCNSS: rootvnode ready; starting Stage-2 (mode=%d)\n", ugg_wcnss_mode);
++	ugg_wcnss_sleep_ms(6000);
++
++	uint32_t mdt_len = 0;
++	int err = ENOENT;
++	for (unsigned sec = 0; sec < 35; sec++) {
++		err = ugg_read_file_buf(mdt_path, (uint8_t *)mdt_va, UGG_MDT_BUF_SIZE, &mdt_len);
++		if (err == 0) {
++			break;
++		}
++		ugg_wcnss_sleep_ms(1000);
++	}
++	if (err != 0 || mdt_len < sizeof(struct ugg_elf32_hdr)) {
++		printf("UGG WCNSS: failed to read %s (err=%d len=%u)\n", mdt_path, err, mdt_len);
++		return;
++	}
++
++	const struct ugg_elf32_hdr *eh = (const struct ugg_elf32_hdr *)mdt_va;
++	if (eh->e_ident[0] != 0x7f || eh->e_ident[1] != 'E' ||
++	    eh->e_ident[2] != 'L' || eh->e_ident[3] != 'F' ||
++	    eh->e_ident[4] != 1 || eh->e_phnum == 0 || eh->e_phnum > 32) {
++		printf("UGG WCNSS: invalid ELF32 MDT header\n");
++		return;
++	}
++	printf("UGG WCNSS: loaded %s (%u B, phnum=%u, pa=0x%llx)\n",
++	    mdt_path, mdt_len, eh->e_phnum, (unsigned long long)mdt_pa);
++	ugg_wcnss_sleep_ms(6000);
++
++	flush_dcache(mdt_va, UGG_MDT_BUF_SIZE, FALSE);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	/* Step 0: Vote ON GCC Crypto Engine (CE1) clocks required by TZ PAS_INIT_IMAGE */
++	vm_offset_t gcc_ce = ml_io_map(UGG_GCC_CRYPTO_PA, 0x1000u);
++	vm_offset_t gcc_vt = ml_io_map(UGG_GCC_VOTE_PA, 0x1000u);
++	if (gcc_ce != 0 && gcc_vt != 0) {
++		uint32_t vote = *(volatile uint32_t *)(gcc_vt + 0x004u);
++		*(volatile uint32_t *)(gcc_vt + 0x004u) = vote | 0x7u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		ugg_wcnss_sleep_ms(5);
++		printf("UGG WCNSS: CE1 clocks vote 0x%08x->0x%08x CBCR=[0x%08x 0x%08x 0x%08x] RCG=[0x%08x 0x%08x]\n",
++		    vote, *(volatile uint32_t *)(gcc_vt + 0x004u),
++		    *(volatile uint32_t *)(gcc_ce + 0x01cu),
++		    *(volatile uint32_t *)(gcc_ce + 0x020u),
++		    *(volatile uint32_t *)(gcc_ce + 0x024u),
++		    *(volatile uint32_t *)(gcc_ce + 0x004u),
++		    *(volatile uint32_t *)(gcc_ce + 0x008u));
++		ugg_wcnss_sleep_ms(6000);
++	}
++
++	/* Step 1: PAS_INIT_IMAGE(id=6, mdt_pa) */
++	uint64_t r1 = 0;
++	int32_t rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_INIT_IMAGE,
++	    UGG_SCM_ARGS2(0, 2), UGG_PAS_ID_WCNSS, mdt_pa, 0, &r1);
++	printf("UGG WCNSS: PAS_INIT_IMAGE(id=6, pa=0x%llx) rc=%d r1=0x%llx\n",
++	    (unsigned long long)mdt_pa, rc, (unsigned long long)r1);
++	if (rc != 0 || ugg_wcnss_mode < 4) {
++		printf("UGG WCNSS: stopping after PAS_INIT_IMAGE (mode=%d rc=%d)\n", ugg_wcnss_mode, rc);
++		return;
++	}
++	ugg_wcnss_sleep_ms(2000);
++
++	/* Step 2: PAS_MEM_SETUP(id=6, 0x8e300000, 0x700000) */
++	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_MEM_SETUP,
++	    UGG_SCM_ARGS3(0, 0, 0), UGG_PAS_ID_WCNSS, UGG_WCNSS_FW_PA, UGG_WCNSS_FW_SIZE, &r1);
++	printf("UGG WCNSS: PAS_MEM_SETUP(id=6, 0x%x, 0x%x) rc=%d r1=0x%llx\n",
++	    UGG_WCNSS_FW_PA, UGG_WCNSS_FW_SIZE, rc, (unsigned long long)r1);
++	if (rc != 0) {
++		return;
++	}
++
++	/* Step 3: Load relocatable ELF32 PT_LOAD segments into wcnss_fw_region@8e300000 */
++	const struct ugg_elf32_phdr *ph = (const struct ugg_elf32_phdr *)(mdt_va + eh->e_phoff);
++	uint32_t min_pa = 0xffffffffu, max_pa = 0;
++	for (unsigned i = 0; i < eh->e_phnum; i++) {
++		if (ph[i].p_type != 1 || (ph[i].p_flags & 0x07000000u) == 0x02000000u || ph[i].p_memsz == 0) {
++			continue;
++		}
++		if (ph[i].p_paddr < min_pa) min_pa = ph[i].p_paddr;
++		if (ph[i].p_paddr + ph[i].p_memsz > max_pa) max_pa = ph[i].p_paddr + ph[i].p_memsz;
++	}
++	if (min_pa >= max_pa || (max_pa - min_pa) > UGG_WCNSS_FW_SIZE) {
++		printf("UGG WCNSS: invalid ELF span 0x%x..0x%x\n", min_pa, max_pa);
++		return;
++	}
++
++	/* Load ELF segments via ONE reusable 128 KiB ml_io_map window remapped
++	 * with pmap_remove + pmap_map_bd (zero kmem_free, zero io_map exhaustion!). */
++	uint8_t *tmp = kalloc_data(UGG_CHUNK_SIZE, Z_WAITOK);
++	if (tmp == NULL) {
++		printf("UGG WCNSS: chunk buffer alloc failed\n");
++		return;
++	}
++	vm_offset_t wva = ml_io_map(UGG_WCNSS_FW_PA, 0x20000u);
++	if (wva == 0) {
++		printf("UGG WCNSS: window ml_io_map failed\n");
++		kfree_data(tmp, UGG_CHUNK_SIZE);
++		return;
++	}
++
++	unsigned loaded = 0;
++	for (unsigned i = 0; i < eh->e_phnum; i++) {
++		if (ph[i].p_type != 1 || (ph[i].p_flags & 0x07000000u) == 0x02000000u || ph[i].p_memsz == 0) {
++			continue;
++		}
++		uint32_t rel = ph[i].p_paddr - min_pa;
++		uint32_t seg_pa = UGG_WCNSS_FW_PA + rel;
++		if (ph[i].p_filesz > 0) {
++			char seg_path[96];
++			snprintf(seg_path, sizeof(seg_path), "%s/wcnss.b%02u", UGG_WCNSS_FW_DIR, i);
++			vfs_context_t ctx = vfs_context_create(NULL);
++			vnode_t vp = NULLVP;
++			err = (ctx != NULL) ? vnode_open(seg_path, FREAD, 0, 0, &vp, ctx) : ENOMEM;
++			if (err != 0) {
++				if (ctx != NULL) vfs_context_rele(ctx);
++				printf("UGG WCNSS: failed opening %s (err=%d)\n", seg_path, err);
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				kfree_data(tmp, UGG_CHUNK_SIZE);
++				return;
++			}
++			uint32_t done = 0;
++			while (done < ph[i].p_filesz) {
++				uint32_t want = ph[i].p_filesz - done;
++				if (want > UGG_CHUNK_SIZE) want = UGG_CHUNK_SIZE;
++				int resid = 0;
++				err = vn_rdwr(UIO_READ, vp, (caddr_t)tmp, (int)want, (off_t)done,
++				    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++				if (err != 0 || (uint32_t)resid >= want) {
++					if (err == 0) err = EIO;
++					break;
++				}
++				uint32_t got = want - (uint32_t)resid;
++				uint32_t pa_base = (seg_pa + done) & ~0xfffu;
++				uint32_t pa_off = (seg_pa + done) & 0xfffu;
++				uint32_t map_sz = (pa_off + got + 0xfffu) & ~0xfffu;
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				pmap_map_bd(wva, (vm_map_offset_t)pa_base,
++				    (vm_map_offset_t)(pa_base + map_sz),
++				    VM_PROT_READ | VM_PROT_WRITE);
++				ugg_io_copy_in(wva + pa_off, tmp, got);
++				done += got;
++			}
++			(void)vnode_close(vp, FREAD, ctx);
++			vfs_context_rele(ctx);
++			if (err != 0) {
++				printf("UGG WCNSS: failed loading %s (err=%d)\n", seg_path, err);
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				kfree_data(tmp, UGG_CHUNK_SIZE);
++				return;
++			}
++			loaded++;
++		}
++		if (ph[i].p_memsz > ph[i].p_filesz) {
++			uint32_t zpos = seg_pa + ph[i].p_filesz;
++			uint32_t zrem = ph[i].p_memsz - ph[i].p_filesz;
++			while (zrem > 0) {
++				uint32_t zstep = (zrem > UGG_CHUNK_SIZE) ? UGG_CHUNK_SIZE : zrem;
++				uint32_t pa_base = zpos & ~0xfffu;
++				uint32_t pa_off = zpos & 0xfffu;
++				uint32_t map_sz = (pa_off + zstep + 0xfffu) & ~0xfffu;
++				pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++				pmap_map_bd(wva, (vm_map_offset_t)pa_base,
++				    (vm_map_offset_t)(pa_base + map_sz),
++				    VM_PROT_READ | VM_PROT_WRITE);
++				ugg_io_zero(wva + pa_off, zstep);
++				zpos += zstep;
++				zrem -= zstep;
++			}
++		}
++	}
++	pmap_remove(kernel_pmap, wva, wva + 0x20000u);
++	kfree_data(tmp, UGG_CHUNK_SIZE);
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("UGG WCNSS: loaded %u ELF segments into 0x%x (span %u B)\n",
++	    loaded, UGG_WCNSS_FW_PA, max_pa - min_pa);
++	if (ugg_wcnss_mode < 5) {
++		printf("UGG WCNSS: stopping after ELF load (mode=%d)\n", ugg_wcnss_mode);
++		return;
++	}
++	ugg_wcnss_sleep_ms(2000);
++
++	/* Step 4: PAS_AUTH_AND_RESET(id=6) */
++	rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_AUTH_RESET,
++	    UGG_SCM_ARGS1(0), UGG_PAS_ID_WCNSS, 0, 0, &r1);
++	printf("UGG WCNSS: PAS_AUTH_AND_RESET(id=6) rc=%d r1=0x%llx\n",
++	    rc, (unsigned long long)r1);
++	if (rc != 0) {
++		return;
++	}
++
++	/* Step 5: Wait 3s for Pronto ARM9 boot and inspect PMU + SMEM/SMD */
++	ugg_wcnss_sleep_ms(3000);
++	vm_offset_t p = ml_io_map(UGG_PRONTO_PA, UGG_PRONTO_SIZE);
++	if (p != 0) {
++		printf("UGG WCNSS: Pronto post-boot +0x00=0x%08x +0x04=0x%08x +0x08=0x%08x +0x0c=0x%08x\n",
++		    *(volatile uint32_t *)(p + 0x00), *(volatile uint32_t *)(p + 0x04),
++		    *(volatile uint32_t *)(p + 0x08), *(volatile uint32_t *)(p + 0x0c));
++	}
++	ugg_scan_smem_smd();
++	printf("UGG WCNSS: Stage-2 PAS boot complete\n");
++}
++
++static void
++ugg_wcnss_worker(void *arg __unused, wait_result_t wr __unused)
++{
++	uint64_t f[8];
++
++	/* 1. Probe SMC64 / SMC32 convention via INFO_FAST */
++	bzero(f, sizeof(f));
++	f[0] = UGG_SCM_INFO_FAST | UGG_SCM_SMC64;
++	f[1] = 1;
++	f[2] = UGG_SCM_INFO_FAST;
++	ugg_smc_call(f);
++	bool use64 = ((int32_t)(uint32_t)f[0] == 0 && f[1] != 0);
++	printf("UGG WCNSS: SCM64 probe rc=%d val=0x%llx (using %s)\n",
++	    (int32_t)(uint32_t)f[0], (unsigned long long)f[1], use64 ? "SMC64" : "SMC32");
++
++	/* 2. Query PAS_SUPPORTED for PAS_ID_WCNSS (6) */
++	uint64_t supported = 0;
++	int32_t rc = ugg_scm_call_retry(use64, UGG_SCM_PAS_SUPPORTED,
++	    UGG_SCM_ARGS1(0), UGG_PAS_ID_WCNSS, 0, 0, &supported);
++	printf("UGG WCNSS: TZ PAS_SUPPORTED(id=%u) rc=%d supported=%llu\n",
++	    UGG_PAS_ID_WCNSS, rc, (unsigned long long)supported);
++
++	/* 3. Optional read-only Pronto PMU register dump */
++	if (ugg_wcnss_mode >= 2) {
++		vm_offset_t p = ml_io_map(UGG_PRONTO_PA, UGG_PRONTO_SIZE);
++		if (p != 0) {
++			printf("UGG WCNSS: Pronto@0x%x +0x00=0x%08x +0x04=0x%08x +0x08=0x%08x +0x0c=0x%08x\n",
++			    UGG_PRONTO_PA,
++			    *(volatile uint32_t *)(p + 0x00), *(volatile uint32_t *)(p + 0x04),
++			    *(volatile uint32_t *)(p + 0x08), *(volatile uint32_t *)(p + 0x0c));
++		}
++	}
++
++	/* 4. Stage-2 TZ PAS firmware boot */
++	if (ugg_wcnss_mode >= 3 && rc == 0 && supported != 0) {
++		ugg_wcnss_boot_pas(use64);
++	}
++}
++
++void
++ugg_wcnss_start(void)
++{
++	if (ugg_wcnss_started) {
++		return;
++	}
++	ugg_wcnss_started = true;
++	int mode = 0;
++	(void)PE_parse_boot_argn("uggwcnss", &mode, sizeof(mode));
++	if (mode <= 0) {
++		return;
++	}
++	ugg_wcnss_mode = mode;
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start(ugg_wcnss_worker, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SANTONI */

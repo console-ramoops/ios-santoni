@@ -1,0 +1,81 @@
+Subject: [PATCH 0236] ugg: enable 50 MHz eMMC High-Speed clock with automatic 25 MHz fallback
+
+After CMD6 switches the internal eMMC 5.1 card to 8-bit bus width and
+High-Speed timing (EXT_CSD[185]=1, JEDEC max 52 MHz), program GCC
+sdcc1_apps_clk_src to 50 MHz (GPLL0 800 MHz / 16 bypass, matching ugg's DT
+qcom,clk-rates 0x2faf080 = 50 MHz) when boot-arg santonisdhci_50m != 0
+(default 1). Immediately verify the 50 MHz link with CMD13 + CMD8 EXT_CSD
+check; if either fails, roll back cleanly to 25 MHz so boot always succeeds.
+
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -277,6 +277,8 @@
+  *            M=1, N=~(4-1)=0xfc, D=~clamp(4,1,6)=0xfb, CFG=0x2017
+  *   25 MHz:  GPLL0 800 MHz, h=16 -> pre_div 31, m=1, n=2, dual edge
+  *            M=1, N=~(2-1)=0xfe, D=~clamp(2,1,2)=0xfd, CFG=0x211f
++ *   50 MHz:  GPLL0 800 MHz, h=16 -> pre_div 31, bypass (mode=0)
++ *            M=0, N=0, D=0, CFG=0x011f (JEDEC HS max 52 MHz, ugg DT 0x2faf080)
+  */
+ struct santoni_gcc_rate {
+ 	const char *name;
+@@ -287,9 +289,11 @@ struct santoni_gcc_rate {
+ static const struct santoni_gcc_rate santoni_gcc_rates[] = {
+ 	{ "400 kHz", 0x01u, 0xfcu, 0xfbu, 0x2017u },
+ 	{ "25 MHz",  0x01u, 0xfeu, 0xfdu, 0x211fu },
++	{ "50 MHz",  0x00u, 0x00u, 0x00u, 0x011fu },
+ };
+ #define SANTONI_GCC_RATE_400K   0
+ #define SANTONI_GCC_RATE_25M    1
++#define SANTONI_GCC_RATE_50M    2
+ 
+ /*
+  * The relative card address the bootloader assigned in CMD3. Qualcomm LK/ABL
+@@ -1826,9 +1830,45 @@ sdhci_enumerate_card(void)
+ 		return error;
+ 	}
+ 
++	/*
++	 * Optional 2x High-Speed clock upgrade (25 MHz -> 50 MHz): card and host
++	 * are already in 8-bit High-Speed mode (rated up to 52 MHz). Verify with
++	 * CMD13 + EXT_CSD readback and roll back to 25 MHz on any error.
++	 */
++	int use_50m = 1;
++	bool at_50m = false;
++	(void)PE_parse_boot_argn("santonisdhci_50m", &use_50m, sizeof(use_50m));
++	if (use_50m != 0) {
++		if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]) == 0) {
++			sdhci_clock_output();
++			uint32_t r1_50 = 0, sec_50 = 0;
++			uint8_t hs_50 = 0;
++			int chk = sdhci_send_status(se.rca, &r1_50);
++			if (chk == 0) {
++				dma_sync(SDHCI_BLOCK, TRUE);
++				chk = sdhci_read_pio(8, 0, 1, (void *)(se.dma + DMA_BOUNCE));
++				if (chk == 0) {
++					dma_sync(SDHCI_BLOCK, TRUE);
++					memcpy(&sec_50, (const void *)(se.dma + DMA_BOUNCE + 212), 4);
++					hs_50 = *(const uint8_t *)(se.dma + DMA_BOUNCE + 185);
++					if (sec_50 == se.sec_count && hs_50 == EXT_CSD_TIMING_HS) {
++						at_50m = true;
++					}
++				}
++			}
++			if (!at_50m) {
++				printf("SANTONI SDHCI: 50 MHz verify failed (err=%d r1=0x%08x sec=%u hs=%u); falling back to 25 MHz\n",
++				    chk, r1_50, sec_50, hs_50);
++				(void)sdhci_reset_paths();
++				(void)sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
++				sdhci_clock_output();
++			}
++		}
++	}
++
+ 	se.enumerated = true;
+-	printf("SANTONI SDHCI: enumeration complete: 25 MHz, 8-bit, "
+-	    "high-speed\n");
++	printf("SANTONI SDHCI: enumeration complete: %s, 8-bit, "
++	    "high-speed\n", at_50m ? "50 MHz" : "25 MHz");
+ 	return 0;
+ }
+ 

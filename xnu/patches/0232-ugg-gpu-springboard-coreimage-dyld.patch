@@ -1,0 +1,190 @@
+Subject: [PATCH] ugg: port sweet SpringBoard CoreImage CPU loader & vn_getpath dyld policy
+
+Ports nonrootus/ios-sweet_k6a's SpringBoard CoreImage CPU workaround (0200)
+and name-cache vn_getpath dyld policy (0175/0200) onto Santoni's Adreno 505
+renderer admission path:
+
+1. bsd/kern/kern_exec.c: when the full Adreno 505 GLES renderer boot-args are
+   active (santonigpu=3 santonigpu_render=1 santonigpu_ui=0
+   santonigpu_graphics=1 santonigpu_raster=1 santonigpu_gles=1
+   santonigpu_renderer=1), append DYLD_INSERT_LIBRARIES pointing to the
+   stable loader symlink when exec'ing SpringBoard so CoreImage uses its CPU
+   renderer instead of crashing on NULL Apple OpenGL ES.
+2. iokit/Kernel/arm/SantoniGraphics.cpp: replace re-entrant vnode_lookup() /
+   vnode_getattr() inside dyld selector 90 with name-cache vn_getpath() +
+   MNT_ROOTFS + VREG verification, admitting both /usr/libexec/backboardd
+   and SpringBoard for DYLD_INSERT_LIBRARIES while keeping GPU IOKit
+   ownership strictly restricted to /usr/libexec/backboardd.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index f41b75b..d0fef8a 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5568,6 +5568,36 @@ bad:
+  * Note:	The argument and environment vectors are user space pointers
+  *		to arrays of user space pointers.
+  */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++/* Ported from ios-sweet_k6a (0200): when the Adreno 505 GLES renderer is
++ * opted in, inject the UI loader into backboardd (EAGL/Mesa GLES bridge)
++ * and SpringBoard (CoreImage CPU software renderer). */
++static bool
++ugg_exec_wants_gpu_loader(struct image_params *imgp)
++{
++	static int requested = -1;
++
++	if (requested < 0) {
++		int mode = 0, render = 0, ui = 0, graphics = 0, raster = 0, gles = 0, renderer = 0;
++		PE_parse_boot_argn("santonigpu", &mode, sizeof(mode));
++		PE_parse_boot_argn("santonigpu_render", &render, sizeof(render));
++		PE_parse_boot_argn("santonigpu_ui", &ui, sizeof(ui));
++		PE_parse_boot_argn("santonigpu_graphics", &graphics, sizeof(graphics));
++		PE_parse_boot_argn("santonigpu_raster", &raster, sizeof(raster));
++		PE_parse_boot_argn("santonigpu_gles", &gles, sizeof(gles));
++		PE_parse_boot_argn("santonigpu_renderer", &renderer, sizeof(renderer));
++		requested = (mode == 3 && render == 1 && ui == 0 &&
++		    graphics == 1 && raster == 1 && gles == 1 && renderer == 1);
++	}
++	if (!requested || imgp->ip_strings == NULL) {
++		return false;
++	}
++	const char *exe = imgp->ip_strings + strlen(EXECUTABLE_KEY);
++	return strcmp(exe, "/usr/libexec/backboardd") == 0 ||
++	    strcmp(exe, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") == 0;
++}
++#endif
++
+ __attribute__((noinline))
+ static int
+ exec_extract_strings(struct image_params *imgp)
+@@ -5741,6 +5771,25 @@ exec_extract_strings(struct image_params *imgp)
+ 		imgp->ip_envc++;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++	if (ugg_exec_wants_gpu_loader(imgp)) {
++		static const char loader[] =
++		    "DYLD_INSERT_LIBRARIES=/usr/local/lib/santoni-gpu-ui/libsantoni-ui-loader.dylib";
++
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(loader), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		printf("UGG GPU: injecting UI loader into %s\n", imgp->ip_strings + strlen(EXECUTABLE_KEY));
++	}
++#endif
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff --git a/iokit/Kernel/arm/SantoniGraphics.cpp b/iokit/Kernel/arm/SantoniGraphics.cpp
+index 0d1767b..6c81442 100644
+--- a/iokit/Kernel/arm/SantoniGraphics.cpp
++++ b/iokit/Kernel/arm/SantoniGraphics.cpp
+@@ -17,6 +17,9 @@
+ #include <mach/mach_time.h>
+ #include <sys/proc.h>
+ #include <sys/vnode.h>
++#include <sys/mount.h>
++#include <sys/param.h>
++#include <string.h>
+ extern "C" {
+ #include "../../../bsd/dev/santoni_gpu_graphics.h"
+ #include "../../../bsd/dev/santoni_gpu_graphics_hw.h"
+@@ -61,54 +64,44 @@ extern void santoni_gpu_dyld_trace_event(proc_t process,unsigned token,unsigned
+  * Use the calling thread's context for lookup and getattr; these VFS calls
+  * may sleep and must remain outside gfx.lock. Early-dyld lock causality is
+  * unproven; the syscall diagnostic reports actual policy/copy outcomes. */
+-static bool __attribute__((noinline)) gfx_renderer_task(task_t owner)
++static bool __attribute__((noinline)) gfx_exec_matches(proc_t process, const char *target_path)
+ {
+-    proc_t process=current_proc();
+-    if(!owner || owner!=current_task() || !process || proc_task(process)!=owner ||
+-        proc_pid(process)<=0 || proc_getuid(process)!=501)return false;
+-    unsigned token=santoni_gpu_dyld_trace_begin(process,1);
+-    santoni_gpu_dyld_trace_event(process,token,10,0);
+-    vnode_t executable=proc_getexecutablevnode(process),expected=nullptr;
+-    santoni_gpu_dyld_trace_event(process,token,11,executable?0:2);
++    if(!process || proc_pid(process)<=0 || proc_getuid(process)!=501)return false;
++    vnode_t executable=proc_getexecutablevnode(process);
+     if(!executable)return false;
+-    santoni_gpu_dyld_trace_event(process,token,12,0);
+-    vfs_context_t context=vfs_context_current();
+-    santoni_gpu_dyld_trace_event(process,token,13,context?0:2);
+     bool allowed=false;
+-    struct vnode_attr attributes;
+-    VATTR_INIT(&attributes);
+-    VATTR_WANTED(&attributes,va_uid);
+-    VATTR_WANTED(&attributes,va_mode);
+-    if(context) {
+-        santoni_gpu_dyld_trace_event(process,token,14,0);
+-        int error=vnode_lookup("/usr/libexec/backboardd",VNODE_LOOKUP_NOFOLLOW,&expected,context);
+-        santoni_gpu_dyld_trace_event(process,token,15,error);
+-        if(!error && expected && expected==executable) {
+-            santoni_gpu_dyld_trace_event(process,token,16,0);
+-            unsigned type=vnode_vtype(expected);
+-            santoni_gpu_dyld_trace_event(process,token,17,(int)type);
+-            if(type==VREG) {
+-                santoni_gpu_dyld_trace_event(process,token,18,0);
+-                error=vnode_getattr(expected,&attributes,context);
+-                santoni_gpu_dyld_trace_event(process,token,19,error);
+-                if(!error && VATTR_IS_SUPPORTED(&attributes,va_uid) &&
+-                    VATTR_IS_SUPPORTED(&attributes,va_mode) && attributes.va_uid==0 &&
+-                    !(attributes.va_mode&0022))allowed=true;
++    if(vnode_vtype(executable)==VREG) {
++        mount_t mp=vnode_mount(executable);
++        if(mp && (vfs_flags(mp)&MNT_ROOTFS)) {
++            char path[MAXPATHLEN];
++            int length=(int)sizeof(path);
++            if(vn_getpath(executable,path,&length)==0 && strcmp(path,target_path)==0) {
++                allowed=true;
+             }
+         }
+     }
+-    if(expected) {
+-        santoni_gpu_dyld_trace_event(process,token,20,0);
+-        vnode_put(expected);
+-        santoni_gpu_dyld_trace_event(process,token,21,0);
+-    }
+-    santoni_gpu_dyld_trace_event(process,token,22,0);
+     vnode_put(executable);
+-    santoni_gpu_dyld_trace_event(process,token,23,0);
++    return allowed;
++}
++
++static bool __attribute__((noinline)) gfx_renderer_task(task_t owner)
++{
++    proc_t process=current_proc();
++    if(!owner || owner!=current_task() || !process || proc_task(process)!=owner ||
++        proc_pid(process)<=0 || proc_getuid(process)!=501)return false;
++    unsigned token=santoni_gpu_dyld_trace_begin(process,1);
++    santoni_gpu_dyld_trace_event(process,token,10,0);
++    bool allowed=gfx_exec_matches(process,"/usr/libexec/backboardd");
+     santoni_gpu_dyld_trace_event(process,token,24,allowed?1:0);
+     return allowed;
+ }
+ 
++static bool __attribute__((noinline)) gfx_dyld_allowed_task(proc_t process)
++{
++    if(gfx_renderer_task(current_task()))return true;
++    return gfx_exec_matches(process,"/System/Library/CoreServices/SpringBoard.app/SpringBoard");
++}
++
+ /* dyld-1042.1 DyldProcessConfig::Security uses bit1 for path variables
+  * and bit5 for failed insertions. Retained iOS dyld words were also replayed.
+  * The loader and every dependency use absolute paths; method replacement needs
+@@ -126,7 +119,7 @@ uint64_t __attribute__((noinline)) santoni_gpu_graphics_dyld_flags(proc_t proces
+     PE_parse_boot_argn("santonigpu_gles",&gles,sizeof(gles));
+     PE_parse_boot_argn("santonigpu_renderer",&renderer,sizeof(renderer));
+     if(graphics!=1 || mode!=3 || render!=1 || ui!=0 || raster!=1 || gles!=1 || renderer!=1 ||
+-        !gfx_renderer_task(current_task()))return 0;
++        !gfx_dyld_allowed_task(process))return 0;
+     return (1ull<<1)|(1ull<<5);
+ }
+ 

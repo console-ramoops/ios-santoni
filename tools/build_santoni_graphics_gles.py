@@ -154,7 +154,7 @@ def build(mesa,output,eagl=False,ui_loader=False):
     cxx=subprocess.check_output(['xcrun','--sdk','iphoneos','--find','clang++'],text=True).strip()
     ar=subprocess.check_output(['xcrun','--sdk','iphoneos','--find','ar'],text=True).strip()
     target=['--target=arm64-apple-ios16.0','-isysroot',sdk,'-mcpu=cortex-a53',*IOS_CODEGEN_FLAGS]
-    defines=['-DSANTONI_GFX_MESA=1','-I'+str(own),'-I'+str(own/'include'),'-I'+str(uapi/'bsd/dev')]
+    defines=['-DSANTONI_GFX_MESA=1','-D_DARWIN_C_SOURCE=1','-I'+str(own),'-I'+str(own/'include'),'-I'+str(uapi/'bsd/dev')]
     cross=output/'ios-cross.txt'
     def array(items):return '['+', '.join(repr(item) for item in items)+']'
     cross.write_text('[binaries]\nc = '+array([cc,*target])+ '\ncpp = '+array([cxx,*target])+
@@ -210,7 +210,7 @@ def build(mesa,output,eagl=False,ui_loader=False):
             with generated.open('x') as stream:stream.write(dispatch)
             with (output/'ui-dispatch.json').open('x') as stream:json.dump(dispatch_record,stream,indent=2)
             ui_objects=[]
-            for name in ('readiness','ui_context','ui_backend','ui_dispatch','ui_shader','ui_eagl','ui-generated'):
+            for name in ('readiness','ui_context','ui_backend','ui_dispatch','ui_shader','ugg_ca_uniforms','ui_eagl','ui-generated'):
                 obj=output/(name+'.o');input_source=generated if name=='ui-generated' else own/(name+'.c')
                 command=[cc,*target,'-std=c11','-O2','-fPIC','-Wall','-Wextra','-Werror',*defines,*tracker_defines,
                     *['-I'+str(path) for path in includes],'-c',str(input_source),'-o',str(obj)]
@@ -240,7 +240,7 @@ def build(mesa,output,eagl=False,ui_loader=False):
                 subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,check=True);commands.append(command)
                 frontend_inventory.append({'file':str(own/'ui_loader.c'),'arguments':command})
                 command=[cc,*target,'-dynamiclib','-Wl,-dead_strip','-Wl,-install_name,@rpath/libsantoni-ui-loader.dylib',
-                    '-o',str(loader),str(loader_object)]
+                    '-o',str(loader),str(loader_object),'-framework','CoreFoundation','-lobjc']
                 subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,check=True);commands.append(command)
                 subprocess.run(['codesign','--force','--sign','-',str(loader)],stdout=log,stderr=subprocess.STDOUT,check=True)
                 subprocess.run(['xcrun','nm',str(loader)],stdout=(output/'loader-symbols.txt').open('x'),check=True)

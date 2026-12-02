@@ -17,6 +17,7 @@
 #include <string.h>
 #include <stdio.h>
 
+extern void ugg_install_ca_uniforms(void);
 static IMP original_init,original_dealloc,original_api,original_macro,original_macro_upper;
 static IMP original_set_parameter,original_get_parameter,original_tex,original_attach;
 static IMP original_set_current,original_current;
@@ -36,15 +37,38 @@ static bool lock_surface(void *opaque,bool write,struct sgfx_ui_surface *out,uin
 {
     IOSurfaceRef surface=opaque;uint32_t options=write?0:kIOSurfaceLockReadOnly;
     if(IOSurfaceLock(surface,options,seed)!=0)return false;
-    size_t width=IOSurfaceGetWidth(surface),height=IOSurfaceGetHeight(surface),stride=IOSurfaceGetBytesPerRow(surface);
-    /* CoreAnimation's existing framebuffer admission uses exactly these BGRA
-     * bytes. Other formats/planes must not be interpreted as this layout. */
-    if(width>UINT32_MAX || height>UINT32_MAX || stride>UINT32_MAX ||
-        IOSurfaceGetPlaneCount(surface)>1 || IOSurfaceGetBytesPerElement(surface)!=4) {
-        *out=(struct sgfx_ui_surface){0};return true; /* Core always unlocks. */
+    size_t width=IOSurfaceGetWidth(surface),height=IOSurfaceGetHeight(surface);
+    size_t alloc=IOSurfaceGetAllocSize(surface),planes=IOSurfaceGetPlaneCount(surface);
+    uint32_t fmt=IOSurfaceGetPixelFormat(surface);
+    uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(surface);
+    *out=(struct sgfx_ui_surface){0};
+    if(!base || !width || !height || width>UINT32_MAX || height>UINT32_MAX)return true;
+    if(fmt==SGFX_UI_B3A8) {
+        if(planes!=2)return true;
+        uint8_t *rgb=(uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface,0);
+        uint8_t *alpha=(uint8_t *)IOSurfaceGetBaseAddressOfPlane(surface,1);
+        size_t rgb_stride=IOSurfaceGetBytesPerRowOfPlane(surface,0);
+        size_t alpha_stride=IOSurfaceGetBytesPerRowOfPlane(surface,1);
+        if(!rgb || !alpha || rgb<base || alpha<base || rgb_stride>UINT32_MAX || alpha_stride>UINT32_MAX ||
+            IOSurfaceGetBytesPerElementOfPlane(surface,0)!=4 ||
+            IOSurfaceGetBytesPerElementOfPlane(surface,1)!=1)return true;
+        *out=(struct sgfx_ui_surface){
+            .base=base,.allocation_bytes=alloc,.offset=(size_t)(rgb-base),
+            .width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)rgb_stride,
+            .format=fmt,.flip_y=false,.alpha_first=false,
+            .alpha_base=base,.alpha_offset=(size_t)(alpha-base),
+            .alpha_allocation_bytes=alloc,.alpha_stride=(uint32_t)alpha_stride
+        };
+        return true;
     }
-    *out=(struct sgfx_ui_surface){IOSurfaceGetBaseAddress(surface),IOSurfaceGetAllocSize(surface),0,
-        (uint32_t)width,(uint32_t)height,(uint32_t)stride,IOSurfaceGetPixelFormat(surface),false};
+    size_t stride=IOSurfaceGetBytesPerRow(surface),bpe=IOSurfaceGetBytesPerElement(surface);
+    size_t want_bpe=(fmt==SGFX_UI_A008)?1u:(fmt==SGFX_UI_LA08)?2u:(fmt==SGFX_UI_RGHA)?8u:4u;
+    if(stride>UINT32_MAX || planes>1 || bpe!=want_bpe)return true;
+    *out=(struct sgfx_ui_surface){
+        .base=base,.allocation_bytes=alloc,.offset=0,
+        .width=(uint32_t)width,.height=(uint32_t)height,.stride=(uint32_t)stride,
+        .format=fmt,.flip_y=false,.alpha_first=(fmt==SGFX_UI_WRAPPED)
+    };
     return true;
 }
 static bool unlock_surface(void *surface,bool write,uint32_t *seed)
@@ -80,8 +104,8 @@ static bool properties_valid(id properties,int32_t *label,id *share,bool *client
     *label=1;*share=nil;*client_managed=false;if(!properties)return true;
     if(!dictionary(properties))return false;
     CFDictionaryRef p=(CFDictionaryRef)properties;CFIndex count=CFDictionaryGetCount(p);
-    if(count<0 || count>5)return false;
-    const void *keys[5],*values[5];CFDictionaryGetKeysAndValues(p,keys,values);
+    if(count<0 || count>16)return false;
+    const void *keys[16],*values[16];CFDictionaryGetKeysAndValues(p,keys,values);
     for(CFIndex i=0;i<count;i++) {
         if(CFGetTypeID(keys[i])!=CFStringGetTypeID())return false;
         if(CFEqual(keys[i],CFSTR("EAGLContextPropertySharegroup"))) {*share=(id)values[i];continue;}
@@ -96,10 +120,8 @@ static bool properties_valid(id properties,int32_t *label,id *share,bool *client
              * that bit. The caller must keep its context alive while current. */
             if(value!=0 && value!=1)return false;*client_managed=value==1;
         }else if(CFEqual(keys[i],CFSTR("EAGLContextPropertyAccelerated"))) {
-            /* Installation already requires audited raster capability. A
-             * request for software rendering belongs to the native path. */
             if(value!=1)return false;
-        }else return false;
+        }
     }
     return true;
 }
@@ -200,7 +222,11 @@ static unsigned long api(id self,SEL command)
 static void *macro(id self,SEL command)
 {
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
-    if(c)return sgfx_ui_context_macro(c);
+    if(c) {
+        static unsigned mac_seen;
+        if(++mac_seen<=4) {fprintf(stderr,"UGG EAGL: getMacroContextPrivate #%u -> %p\n",mac_seen,(void *)sgfx_ui_context_macro(c));(void)fflush(stderr);}
+        return sgfx_ui_context_macro(c);
+    }
     IMP original=command==sel_registerName("GetMacroContextPrivate")?original_macro_upper:original_macro;
     return ((void *(*)(id,SEL))original)(self,command);
 }
@@ -208,6 +234,8 @@ static unsigned long set_parameter(id self,SEL command,uint32_t name,const int32
 {
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
     if(!c)return ((unsigned long (*)(id,SEL,uint32_t,const int32_t *))original_set_parameter)(self,command,name,value);
+    static unsigned sp_seen;
+    if(++sp_seen<=16) {fprintf(stderr,"UGG EAGL: setParam #%u name=0x%x val=%d\n",sp_seen,name,value?*value:-1);(void)fflush(stderr);}
     /* Rejected context settings never enter Mesa or the GPU. A rejected
      * request returns its API error and leaves an existing renderer usable. */
     return value?0x2710:0x271e;
@@ -216,19 +244,50 @@ static unsigned long get_parameter(id self,SEL command,uint32_t name,int32_t *va
 {
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
     if(!c)return ((unsigned long (*)(id,SEL,uint32_t,int32_t *))original_get_parameter)(self,command,name,value);
+    static unsigned gp_seen;
     /* Retained20H392 _gliGetInteger: numeric query0xe0 returns32-bit0x2060
      * before examining/binding any GL context. Its semantic name is unknown;
      * do not interpret it as a renderer/pixels/acceleration capability. EAGL
      * getParameter:to: forwards the zero-extended32-bit status unchanged. */
-    if(name==0xe0) {if(!value)return 0x271e;*value=0x2060;return 0;}
+    if(name==0xe0) {if(!value)return 0x271e;*value=0x2060;if(++gp_seen<=16){fprintf(stderr,"UGG EAGL: getParam #%u name=0x%x -> 0 val=0x%x\n",gp_seen,name,*value);(void)fflush(stderr);}return 0;}
     if(!value)return 0x271e;
-    *value=0;return 0x2710;
+    *value=0;if(++gp_seen<=16){fprintf(stderr,"UGG EAGL: getParam #%u name=0x%x -> 0x2710\n",gp_seen,name);(void)fflush(stderr);}return 0x2710;
 }
 static bool attach_surface(struct sgfx_ui_context *c,IOSurfaceRef surface,unsigned long target,bool inverted)
 {
-    if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE))return false;
+    static unsigned att_seen;
+    if(++att_seen<=10) {
+        fprintf(stderr,"UGG EAGL: attach_surface #%u target=0x%lx %zux%zu fmt=0x%08x bpe=%zu inv=%d\n",
+            att_seen,target,surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,
+            surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u,surface?IOSurfaceGetBytesPerElement(surface):0,(int)inverted);
+        (void)fflush(stderr);
+    }
+    if(!sgfx_ui_bind(c) || !surface || (target!=GL_TEXTURE_2D && target!=GL_TEXTURE_RECTANGLE)) {
+        static unsigned bind_fail;
+        if(++bind_fail<=12) {
+            struct sgfx_ui_report rpt={0};
+            if(c)(void)sgfx_ui_context_report(c,&rpt);
+            fprintf(stderr,"UGG EAGL: attach_surface precheck fail #%u target=0x%lx surf=%p ctx_err=%u grp_err=%u frames=%u seq=%u\n",
+                bind_fail,target,(void *)surface,rpt.first_failure,rpt.group_failure,rpt.frames,rpt.sequence);
+            (void)fflush(stderr);
+        }
+        return false;
+    }
     GLint texture=0;sgfx_ui_target(c,(GLenum)target);glGetIntegerv(GL_TEXTURE_BINDING_2D,&texture);
-    return texture>0 && glGetError()==GL_NO_ERROR && sgfx_ui_context_attach(c,(uint32_t)texture,surface,inverted);
+    GLenum err=glGetError();
+    bool ok=texture>0 && err==GL_NO_ERROR && sgfx_ui_context_attach(c,(uint32_t)texture,surface,inverted);
+    if(!ok) {
+        static unsigned att_fail;
+        if(++att_fail<=12) {
+            struct sgfx_ui_report rpt={0};
+            (void)sgfx_ui_context_report(c,&rpt);
+            fprintf(stderr,"UGG EAGL: attach_surface fail #%u tex=%d glerr=0x%x ctx_err=%u grp_err=%u %zux%zu fmt=0x%08x bpe=%zu planes=%zu\n",
+                att_fail,(int)texture,(unsigned)err,rpt.first_failure,rpt.group_failure,IOSurfaceGetWidth(surface),IOSurfaceGetHeight(surface),
+                (unsigned)IOSurfaceGetPixelFormat(surface),IOSurfaceGetBytesPerElement(surface),IOSurfaceGetPlaneCount(surface));
+            (void)fflush(stderr);
+        }
+    }
+    return ok;
 }
 static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned long target,unsigned long internal,
     uint32_t width,uint32_t height,unsigned long format,unsigned long type,uint32_t plane,bool inverted)
@@ -236,9 +295,25 @@ static bool texture_surface(id self,SEL command,IOSurfaceRef surface,unsigned lo
     struct sgfx_ui_context *c=sgfx_ui_context_lookup(self);
     if(!c)return ((bool (*)(id,SEL,IOSurfaceRef,unsigned long,unsigned long,uint32_t,uint32_t,
         unsigned long,unsigned long,uint32_t,bool))original_tex)(self,command,surface,target,internal,width,height,format,type,plane,inverted);
+    bool int_ok=(internal==GL_RGBA || internal==GL_RGBA8 || internal==GL_BGRA || internal==GL_RGB ||
+        internal==0x1906 || internal==0x1909 || internal==0x190a || internal==0x881a ||
+        internal==0x8051 || internal==0x8059 || internal==0x8229 || internal==0x822b ||
+        internal==0x8c42 || internal==0x8c43 || internal==0x8d62);
+    bool fmt_ok=(format==GL_RGBA || format==GL_BGRA || format==GL_RGB ||
+        format==0x1906 || format==0x1909 || format==0x190a ||
+        format==0x1903 || format==0x8227 || format==0x8c42);
+    bool type_ok=(type==GL_UNSIGNED_BYTE || type==0x140b || type==0x8d61 ||
+        type==0x1406 || type==0x8368 || type==0x8363 || type==0x8033 || type==0x8034);
     if(!surface || plane || width!=IOSurfaceGetWidth(surface) || height!=IOSurfaceGetHeight(surface) ||
-        (internal!=GL_RGBA && internal!=GL_RGBA8 && internal!=GL_BGRA) ||
-        (format!=GL_RGBA && format!=GL_BGRA) || type!=GL_UNSIGNED_BYTE)return false;
+        !int_ok || !fmt_ok || !type_ok) {
+        static unsigned rej_count;
+        if(++rej_count<=12) {
+            fprintf(stderr,"UGG EAGL: texImageIOSurface reject #%u target=0x%lx int=0x%lx fmt=0x%lx type=0x%lx plane=%u %ux%u surf_fmt=0x%08x\n",
+                rej_count,target,internal,format,type,plane,width,height,surface?(unsigned)IOSurfaceGetPixelFormat(surface):0u);
+            (void)fflush(stderr);
+        }
+        return false;
+    }
     return attach_surface(c,surface,target,inverted);
 }
 static bool attach(id self,SEL command,unsigned long target,IOSurfaceRef surface,bool inverted)
@@ -261,7 +336,16 @@ static bool set_current(id cls,SEL command,id object)
         if(!entry)return false;
         if(old==object)return sgfx_ui_context_bind(c);
         if(manage)retain_object(object);
-        if(!sgfx_ui_context_bind(c)) {if(manage)release_object(object);return false;}
+        if(!sgfx_ui_context_bind(c)) {
+            static unsigned bind_err_seen;
+            if(++bind_err_seen<=12) {
+                struct sgfx_ui_report rpt={0};(void)sgfx_ui_context_report(c,&rpt);
+                fprintf(stderr,"UGG EAGL: setCurrentContext bind fail #%u ctx=%p ctx_err=%u grp_err=%u\n",
+                    bind_err_seen,(void *)object,rpt.first_failure,rpt.group_failure);
+                (void)fflush(stderr);
+            }
+            if(manage)release_object(object);return false;
+        }
         held_current=object;held_current_retained=manage;
         if(old_retained)release_object(old);return true;
     }
@@ -353,6 +437,7 @@ bool sgfx_eagl_install(void)
             goto done;
         }
     }
+    ugg_install_ca_uniforms();
     atomic_store_explicit(&installed,true,memory_order_release);ok=true;
 done:
     if(!ok && renderer_lease>=0) {

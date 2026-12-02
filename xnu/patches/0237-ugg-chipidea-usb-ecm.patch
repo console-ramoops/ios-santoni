@@ -1,0 +1,979 @@
+Subject: [PATCH 0237] ugg: add MSM8940 ChipIdea HS-USB OTG probe & CDC-ECM network driver (ue0)
+
+Adds bsd/dev/ugg_usb.c for the Qualcomm MSM8937/MSM8940 ChipIdea HS-USB OTG
+controller at 0x078db000 (verified from xiaomi,ugg DTB qcom,hsusb-otg@78db000
+and GCC USB_HS clock block at 0x01841000). Controlled by boot-arg uggusb:
+  - uggusb=0 (default): disabled (no register access)
+  - uggusb=1: read-only GCC + ChipIdea register state probe
+  - uggusb=2: full polled ChipIdea device-mode CDC-ECM Ethernet driver
+              creating ue0 (192.168.7.2/24, MAC 02:00:5e:77:ee:02)
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -122,6 +122,7 @@
+ bsd/dev/santoni_gpu_descriptors.c		standard
+ bsd/dev/santoni_gpu_raster.c		standard
+ bsd/dev/santoni_gpu_raster_batch.c		standard
++bsd/dev/ugg_usb.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -108,6 +108,7 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ extern "C" void santoni_gpu_start(void);
++extern "C" void ugg_usb_start(void);
+ #endif
+ 
+ kern_return_t
+@@ -116,6 +117,7 @@
+ 	IOService::publishResource("IOBSD");
+ #if defined(ARM64_BOARD_CONFIG_SANTONI)
+ 	santoni_gpu_start();
++	ugg_usb_start();
+ #endif
+ 
+ #if IOPOLLED_COREFILE
+diff --git a/bsd/dev/ugg_usb.c b/bsd/dev/ugg_usb.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/ugg_usb.c
+@@ -0,0 +1,934 @@
++/*
++ * Xiaomi Redmi Note 5A Prime (ugg / MSM8940) ChipIdea HS-USB OTG device driver.
++ *
++ * Hardware (verified from xiaomi,ugg live DTB & Qualcomm GCC MSM8937/8940):
++ *   - GCC USB_HS block: 0x01841000 (BCR 0x00, SYSTEM_CBCR 0x04, AHB_CBCR 0x08,
++ *                                   SYSTEM_CMD_RCGR 0x10, SYSTEM_CFG_RCGR 0x14)
++ *   - ChipIdea OTG core: 0x078db000 (size 0x400)
++ *
++ * Boot-arg uggusb:
++ *   0 (default): inert
++ *   1: read-only GCC + ChipIdea register snapshot
++ *   2: polled device-mode CDC-ECM Ethernet interface ue0 (192.168.7.2/24)
++ */
++#if defined(ARM64_BOARD_CONFIG_SANTONI)
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <mach/mach_time.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/kpi_socket.h>
++#include <sys/sockio.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/ether_if_module.h>
++#include <net/kpi_interface.h>
++#include <net/kpi_protocol.h>
++#include <netinet/in.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t, addr64_t);
++void ugg_usb_start(void);
++
++/* GCC USB_HS clock registers (base 0x01841000 = GCC 0x01800000 + 0x41000) */
++#define UGG_GCC_USB_PA          0x01841000u
++#define UGG_GCC_USB_SIZE        0x1000u
++#define GCC_USB_HS_BCR          0x000u
++#define GCC_USB_HS_SYSTEM_CBCR  0x004u
++#define GCC_USB_HS_AHB_CBCR     0x008u
++#define GCC_USB_HS_CMD_RCGR     0x010u
++#define GCC_USB_HS_CFG_RCGR     0x014u
++#define GCC_CBCR_CLK_ENABLE     0x00000001u
++#define GCC_CBCR_CLK_OFF        0x80000000u
++
++/* Qualcomm MSM8940 ChipIdea HS-USB OTG core */
++#define UGG_CI_PA               0x078db000u
++#define UGG_CI_SIZE             0x1000u
++
++#define CI_ID                   0x000u
++#define CI_AHB_MODE             0x098u
++#define CI_GENCONFIG            0x09cu
++#define CI_GENCONFIG_2          0x0a0u
++#define CI_USBCMD               0x140u
++#define CI_USBSTS               0x144u
++#define CI_USBINTR              0x148u
++#define CI_DEVICEADDR           0x154u
++#define CI_ENDPTLISTADDR        0x158u
++#define CI_BURSTSIZE            0x160u
++#define CI_ULPI_VIEWPORT        0x170u
++#define CI_PORTSC               0x184u
++#define CI_OTGSC                0x1a4u
++#define CI_USBMODE              0x1a8u
++#define CI_ENDPTSETUPSTAT       0x1acu
++#define CI_ENDPTPRIME           0x1b0u
++#define CI_ENDPTFLUSH           0x1b4u
++#define CI_ENDPTSTAT            0x1b8u
++#define CI_ENDPTCOMPLETE        0x1bcu
++#define CI_ENDPTCTRL(n)         (0x1c0u + 4u * (n))
++#define CI_HS_PHY_CTRL          0x240u
++
++/* GENCONFIG_2 / ULPI bits */
++#define GEN2_SESS_VLD_CTRL_EN   (1u << 7)
++#define ULPI_WAKEUP             (1u << 31)
++#define ULPI_RUN                (1u << 30)
++#define ULPI_WRITE              (1u << 29)
++
++/* USBCMD bits */
++#define USBCMD_RS               (1u << 0)
++#define USBCMD_RST              (1u << 1)
++#define USBCMD_SUTW             (1u << 13)
++#define USBCMD_SESS_VLD_CTRL    (1u << 25)
++
++/* USBSTS bits */
++#define USBSTS_UI               (1u << 0)
++#define USBSTS_UEI              (1u << 1)
++#define USBSTS_PCI              (1u << 2)
++#define USBSTS_URI              (1u << 6)
++#define USBSTS_SLI              (1u << 8)
++
++/* USBMODE bits */
++#define USBMODE_CM_DEVICE       0x02u
++#define USBMODE_SLOM            (1u << 3)
++#define USBMODE_SDIS            (1u << 4)
++
++/* ENDPTCTRL bits */
++#define EPCTRL_RXE              (1u << 7)
++#define EPCTRL_RXR              (1u << 6)
++#define EPCTRL_RXT_BULK         (2u << 2)
++#define EPCTRL_RXS              (1u << 0)
++#define EPCTRL_TXE              (1u << 23)
++#define EPCTRL_TXR              (1u << 22)
++#define EPCTRL_TXT_BULK         (2u << 18)
++#define EPCTRL_TXT_INTR         (3u << 18)
++#define EPCTRL_TXS              (1u << 16)
++
++/* dQH / dTD hardware structures (ChipIdea / EHCI device mode) */
++#define DTD_TERMINATE           0x00000001u
++#define DTD_STATUS_ACTIVE       0x00000080u
++#define DTD_STATUS_HALTED       0x00000040u
++#define DTD_STATUS_ERR_MASK     0x00000068u
++#define DTD_IOC                 (1u << 15)
++
++struct ci_dqh {
++	uint32_t cap;           /* [26:16] max_pkt, [29] ZLT, [15] IOS */
++	uint32_t current_dtd;
++	uint32_t next_dtd;
++	uint32_t token;
++	uint32_t buf[5];
++	uint32_t reserved;
++	uint32_t setup[2];
++	uint32_t pad[4];
++} __attribute__((aligned(64)));
++
++struct ci_dtd {
++	uint32_t next;
++	uint32_t token;
++	uint32_t buf[5];
++	uint32_t pad[9];        /* pad to 64-byte cache line */
++} __attribute__((aligned(64)));
++
++_Static_assert(sizeof(struct ci_dqh) == 64, "ci_dqh size");
++_Static_assert(sizeof(struct ci_dtd) == 64, "ci_dtd size");
++
++/*
++ * DMA layout inside a single 32 KiB physically contiguous allocation (< 4 GiB):
++ *   0x0000 .. 0x07ff: 16 dQH entries (2 KiB aligned, EP0..7 OUT/IN)
++ *   0x0800 .. 0x09ff: 8 dTD slots (EP0 OUT/IN, EP1 OUT/IN, EP2 IN)
++ *   0x1000 .. 0x13ff: EP0 data buffer (1024 bytes)
++ *   0x1400 .. 0x143f: EP2 interrupt notification buffer (64 bytes)
++ *   0x2000 .. 0x2fff: EP1 bulk RX buffer (4096 bytes)
++ *   0x3000 .. 0x3fff: EP1 bulk TX buffer (4096 bytes)
++ */
++#define UGG_DMA_SIZE            0x8000u
++#define UGG_DQH_OFF             0x0000u
++#define UGG_DTD_EP0_OUT         0x0800u
++#define UGG_DTD_EP0_IN          0x0840u
++#define UGG_DTD_EP1_OUT         0x0880u
++#define UGG_DTD_EP1_IN          0x08c0u
++#define UGG_DTD_EP2_IN          0x0900u
++#define UGG_BUF_EP0             0x1000u
++#define UGG_BUF_NOTIFY          0x1400u
++#define UGG_BUF_RX              0x2000u
++#define UGG_BUF_TX              0x3000u
++#define UGG_FRAME_MAX           2048u
++
++/* Endpoint bitmasks for ENDPTPRIME / ENDPTFLUSH / ENDPTSTAT / ENDPTCOMPLETE */
++#define EP_BIT_OUT(n)           (1u << (n))
++#define EP_BIT_IN(n)            (1u << (16u + (n)))
++
++#define UGG_TXQ                 32u
++
++static struct {
++	vm_offset_t gcc;
++	vm_offset_t ci;
++	vm_offset_t dma;
++	uint64_t    dma_pa;
++	int         mode;
++	bool        started;
++	bool        configured;
++	bool        ip_configured;
++	uint8_t     data_alt;
++	uint32_t    ep0_expect_status_out;
++	uint32_t    ep0_expect_status_in;
++	ifnet_t     ifp;
++	lck_mtx_t  *lock;
++	mbuf_t      txq[UGG_TXQ];
++	unsigned    txq_head, txq_count;
++	bool        tx_busy;
++	bool        rx_armed;
++	uint64_t    rx_frames, tx_frames, resets, setups;
++} uu;
++
++static inline uint32_t
++reg_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static inline void
++reg_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb oshst" ::: "memory");
++}
++
++static inline void
++uu_sync(uint32_t off, uint32_t len)
++{
++	flush_dcache(uu.dma + off, len, FALSE);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++uu_sleep_ms(uint32_t ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&uu, THREAD_UNINT, deadline);
++	(void)thread_block(THREAD_CONTINUE_NULL);
++}
++
++static struct ci_dqh *
++uu_dqh(unsigned ep, bool in)
++{
++	return (struct ci_dqh *)(uu.dma + UGG_DQH_OFF) + (ep * 2u + (in ? 1u : 0u));
++}
++
++static void
++uu_prime(unsigned ep, bool in, uint32_t dtd_off, uint32_t buf_off, uint32_t len)
++{
++	struct ci_dqh *qh = uu_dqh(ep, in);
++	struct ci_dtd *td = (struct ci_dtd *)(uu.dma + dtd_off);
++	uint32_t buf_pa = (uint32_t)(uu.dma_pa + buf_off);
++	uint32_t td_pa = (uint32_t)(uu.dma_pa + dtd_off);
++	uint32_t bit = in ? EP_BIT_IN(ep) : EP_BIT_OUT(ep);
++
++	if (len > 0) {
++		uu_sync(buf_off, (len + 63u) & ~63u);
++	}
++
++	bzero(td, sizeof(*td));
++	td->next = DTD_TERMINATE;
++	td->token = (len << 16) | DTD_IOC | DTD_STATUS_ACTIVE;
++	td->buf[0] = buf_pa;
++	td->buf[1] = (buf_pa & ~0xfffu) + 0x1000u;
++	td->buf[2] = (buf_pa & ~0xfffu) + 0x2000u;
++	td->buf[3] = (buf_pa & ~0xfffu) + 0x3000u;
++	td->buf[4] = (buf_pa & ~0xfffu) + 0x4000u;
++	uu_sync(dtd_off, sizeof(*td));
++
++	qh->next_dtd = td_pa;
++	qh->token = 0;
++	uu_sync((uint32_t)((vm_offset_t)qh - uu.dma), sizeof(*qh));
++
++	reg_wr(uu.ci, CI_ENDPTPRIME, bit);
++}
++
++static void
++uu_ep0_stall(void)
++{
++	uint32_t v = reg_rd(uu.ci, CI_ENDPTCTRL(0));
++	reg_wr(uu.ci, CI_ENDPTCTRL(0), v | EPCTRL_TXS | EPCTRL_RXS);
++}
++
++/* CDC-ECM USB descriptors (VID 0x1209 / PID 0x0001, identical to ios-sweet). */
++static const uint8_t uu_dev_desc[18] = {
++	18, 1, 0x00, 0x02, 0x02, 0x00, 0x00, 64,
++	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
++};
++static const uint8_t uu_cfg_desc[80] = {
++	9, 2, 80, 0, 2, 1, 0, 0x80, 250,
++	9, 4, 0, 0, 1, 0x02, 0x06, 0x00, 0,
++	5, 0x24, 0x00, 0x10, 0x01,
++	5, 0x24, 0x06, 0, 1,
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,
++	7, 5, 0x82, 0x03, 16, 0, 9,
++	9, 4, 1, 0, 0, 0x0a, 0x00, 0x00, 0,
++	9, 4, 1, 1, 2, 0x0a, 0x00, 0x00, 0,
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,
++};
++static const char *const uu_strings[] = {
++	NULL, "ios-ugg", "UGG iOS (ChipIdea USB Ethernet)", "0001", "02005E77EE01",
++};
++static const uint8_t uu_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
++
++static uint32_t
++uu_string_desc(unsigned idx, uint8_t *out)
++{
++	if (idx == 0) {
++		out[0] = 4; out[1] = 3; out[2] = 0x09; out[3] = 0x04;
++		return 4;
++	}
++	if (idx >= sizeof(uu_strings) / sizeof(uu_strings[0]) || uu_strings[idx] == NULL) {
++		return 0;
++	}
++	const char *s = uu_strings[idx];
++	uint32_t n = 2;
++	for (; *s && n < 252; s++) {
++		out[n++] = (uint8_t)*s;
++		out[n++] = 0;
++	}
++	out[0] = (uint8_t)n;
++	out[1] = 3;
++	return n;
++}
++
++static void uu_rx_arm(void);
++static void uu_tx_kick_locked(void);
++
++static void
++uu_notify_connected(void)
++{
++	uint8_t *n = (uint8_t *)(uu.dma + UGG_BUF_NOTIFY);
++	n[0] = 0xa1; n[1] = 0x00;
++	n[2] = 1; n[3] = 0;
++	n[4] = 0; n[5] = 0;
++	n[6] = 0; n[7] = 0;
++	uu_prime(2, true, UGG_DTD_EP2_IN, UGG_BUF_NOTIFY, 8);
++}
++
++static void
++uu_configure_endpoints(void)
++{
++	if (uu.configured) {
++		return;
++	}
++	/* EP1 OUT & IN: 512-byte bulk, ZLT disabled */
++	struct ci_dqh *qh_rx = uu_dqh(1, false);
++	struct ci_dqh *qh_tx = uu_dqh(1, true);
++	struct ci_dqh *qh_int = uu_dqh(2, true);
++
++	bzero(qh_rx, sizeof(*qh_rx));
++	qh_rx->cap = (512u << 16) | (1u << 29);
++	qh_rx->next_dtd = DTD_TERMINATE;
++
++	bzero(qh_tx, sizeof(*qh_tx));
++	qh_tx->cap = (512u << 16) | (1u << 29);
++	qh_tx->next_dtd = DTD_TERMINATE;
++
++	bzero(qh_int, sizeof(*qh_int));
++	qh_int->cap = (16u << 16) | (1u << 29);
++	qh_int->next_dtd = DTD_TERMINATE;
++
++	uu_sync(UGG_DQH_OFF, 16u * sizeof(struct ci_dqh));
++
++	reg_wr(uu.ci, CI_ENDPTCTRL(1),
++	    EPCTRL_RXE | EPCTRL_RXR | EPCTRL_RXT_BULK |
++	    EPCTRL_TXE | EPCTRL_TXR | EPCTRL_TXT_BULK);
++	reg_wr(uu.ci, CI_ENDPTCTRL(2),
++	    EPCTRL_TXE | EPCTRL_TXR | EPCTRL_TXT_INTR);
++
++	uu.configured = true;
++	uu.tx_busy = false;
++	uu_rx_arm();
++	printf("UGG USB: ChipIdea ECM endpoints configured\n");
++}
++
++static void
++uu_handle_setup(void)
++{
++	struct ci_dqh *qh0 = uu_dqh(0, false);
++	uint32_t s0 = 0, s1 = 0;
++
++	/* ChipIdea setup tripwire protocol (USBCMD.SUTW) */
++	for (unsigned tries = 0; tries < 8; tries++) {
++		reg_wr(uu.ci, CI_ENDPTSETUPSTAT, 1u);
++		reg_wr(uu.ci, CI_USBCMD, reg_rd(uu.ci, CI_USBCMD) | USBCMD_SUTW);
++		uu_sync(UGG_DQH_OFF, sizeof(*qh0));
++		s0 = qh0->setup[0];
++		s1 = qh0->setup[1];
++		if (reg_rd(uu.ci, CI_USBCMD) & USBCMD_SUTW) {
++			break;
++		}
++	}
++	reg_wr(uu.ci, CI_USBCMD, reg_rd(uu.ci, CI_USBCMD) & ~USBCMD_SUTW);
++
++	/* Flush any lingering EP0 transfers before responding */
++	reg_wr(uu.ci, CI_ENDPTFLUSH, EP_BIT_OUT(0) | EP_BIT_IN(0));
++	for (unsigned i = 0; i < 1000 && (reg_rd(uu.ci, CI_ENDPTFLUSH) & (EP_BIT_OUT(0) | EP_BIT_IN(0))); i++) {
++		__builtin_arm_yield();
++	}
++	reg_wr(uu.ci, CI_ENDPTCOMPLETE, EP_BIT_OUT(0) | EP_BIT_IN(0));
++
++	uint8_t st[8];
++	memcpy(st, &s0, 4);
++	memcpy(st + 4, &s1, 4);
++
++	uint8_t bmType = st[0];
++	uint8_t bReq = st[1];
++	uint16_t wValue = (uint16_t)(st[2] | ((uint16_t)st[3] << 8));
++	uint16_t wIndex = (uint16_t)(st[4] | ((uint16_t)st[5] << 8));
++	uint16_t wLength = (uint16_t)(st[6] | ((uint16_t)st[7] << 8));
++	uint8_t *data = (uint8_t *)(uu.dma + UGG_BUF_EP0);
++	uint32_t n = 0;
++	bool ok = true;
++	bool dir_in = (bmType & 0x80u) != 0;
++
++	uu.setups++;
++	if (uu.setups <= 32) {
++		printf("UGG USB: setup %02x %02x %04x %04x len %u\n",
++		    bmType, bReq, wValue, wIndex, wLength);
++	}
++
++	if ((bmType & 0x60u) == 0x20u) {
++		/* CDC class request (e.g. SET_ETHERNET_PACKET_FILTER) */
++		ok = (wLength == 0);
++	} else if ((bmType & 0x60u) != 0) {
++		ok = false;
++	} else if (bReq == 6u) {        /* GET_DESCRIPTOR */
++		switch (wValue >> 8) {
++		case 1:
++			memcpy(data, uu_dev_desc, sizeof(uu_dev_desc));
++			n = sizeof(uu_dev_desc);
++			break;
++		case 2:
++			memcpy(data, uu_cfg_desc, sizeof(uu_cfg_desc));
++			n = sizeof(uu_cfg_desc);
++			break;
++		case 3:
++			n = uu_string_desc(wValue & 0xffu, data);
++			ok = (n != 0);
++			break;
++		default:
++			ok = false;
++			break;
++		}
++	} else if (bReq == 5u) {        /* SET_ADDRESS */
++		/* USBADRA (bit 24): hardware advances address after IN status ZLP */
++		reg_wr(uu.ci, CI_DEVICEADDR, (((uint32_t)(wValue & 0x7fu)) << 25) | (1u << 24));
++		printf("UGG USB: address %u\n", wValue & 0x7fu);
++	} else if (bReq == 9u) {        /* SET_CONFIGURATION */
++		if (wValue == 1u) {
++			uu_configure_endpoints();
++		}
++		printf("UGG USB: configured (%u)\n", wValue);
++	} else if (bReq == 8u) {        /* GET_CONFIGURATION */
++		data[0] = uu.configured ? 1u : 0u;
++		n = 1;
++	} else if (bReq == 0u) {        /* GET_STATUS */
++		data[0] = 0; data[1] = 0;
++		n = 2;
++	} else if (bReq == 11u) {       /* SET_INTERFACE */
++		if (wIndex == 1u) {
++			uu.data_alt = (uint8_t)wValue;
++			if (wValue == 1u && uu.configured) {
++				uu_notify_connected();
++			}
++		}
++	} else if (bReq == 10u) {       /* GET_INTERFACE */
++		data[0] = (wIndex == 1u) ? uu.data_alt : 0u;
++		n = 1;
++	} else if (bReq == 1u || bReq == 3u) {
++		/* CLEAR/SET_FEATURE */
++	} else {
++		ok = false;
++	}
++
++	if (!ok) {
++		uu_ep0_stall();
++		return;
++	}
++
++	if (wLength == 0) {
++		/* Status stage: IN ZLP */
++		uu.ep0_expect_status_out = 0;
++		uu.ep0_expect_status_in = 1;
++		uu_prime(0, true, UGG_DTD_EP0_IN, UGG_BUF_EP0, 0);
++	} else if (dir_in) {
++		if (n > wLength) {
++			n = wLength;
++		}
++		uu.ep0_expect_status_out = 1;
++		uu.ep0_expect_status_in = 0;
++		uu_prime(0, true, UGG_DTD_EP0_IN, UGG_BUF_EP0, n);
++		/* Also prime OUT ZLP for status stage */
++		uu_prime(0, false, UGG_DTD_EP0_OUT, UGG_BUF_EP0, 0);
++	} else {
++		/* Host-to-device data not expected for our supported requests */
++		uu_ep0_stall();
++	}
++}
++
++static void
++uu_rx_arm(void)
++{
++	uu.rx_armed = true;
++	uu_prime(1, false, UGG_DTD_EP1_OUT, UGG_BUF_RX, UGG_FRAME_MAX);
++}
++
++static void
++uu_rx_done(void)
++{
++	struct ci_dtd *td = (struct ci_dtd *)(uu.dma + UGG_DTD_EP1_OUT);
++	uu_sync(UGG_DTD_EP1_OUT, sizeof(*td));
++	uint32_t rem = (td->token >> 16) & 0x7fffu;
++	uint32_t status = td->token & 0xffu;
++	uu.rx_armed = false;
++
++	if ((status & DTD_STATUS_ERR_MASK) == 0 && rem <= UGG_FRAME_MAX) {
++		uint32_t len = UGG_FRAME_MAX - rem;
++		uu_sync(UGG_BUF_RX, (len + 63u) & ~63u);
++		if (uu.ifp != NULL && len >= ETHER_HDR_LEN && len <= ETHER_MAX_LEN) {
++			mbuf_t m = NULL;
++			if (mbuf_allocpacket(MBUF_DONTWAIT, len, NULL, &m) == 0 &&
++			    mbuf_copyback(m, 0, len, (const void *)(uu.dma + UGG_BUF_RX), MBUF_DONTWAIT) == 0) {
++				struct ifnet_stat_increment_param stats = {};
++				void *hdr = mbuf_data(m);
++				mbuf_pkthdr_setrcvif(m, uu.ifp);
++				mbuf_pkthdr_setheader(m, hdr);
++				mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++				(void)mbuf_setdata(m, (char *)mbuf_data(m) + ETHER_HDR_LEN,
++				    mbuf_len(m) - ETHER_HDR_LEN);
++				stats.packets_in = 1;
++				stats.bytes_in = len;
++				uu.rx_frames++;
++				ifnet_input(uu.ifp, m, &stats);
++			} else if (m != NULL) {
++				mbuf_freem(m);
++			}
++		}
++	}
++	if (uu.configured) {
++		uu_rx_arm();
++	}
++}
++
++static void
++uu_tx_kick_locked(void)
++{
++	while (!uu.tx_busy && uu.txq_count > 0 && uu.configured) {
++		mbuf_t m = uu.txq[uu.txq_head];
++		uu.txq_head = (uu.txq_head + 1u) % UGG_TXQ;
++		uu.txq_count--;
++		size_t len = mbuf_pkthdr_len(m);
++		if (len > ETHER_MAX_LEN - ETHER_CRC_LEN) {
++			mbuf_freem(m);
++			continue;
++		}
++		mbuf_copydata(m, 0, len, (void *)(uu.dma + UGG_BUF_TX));
++		mbuf_freem(m);
++		if ((len % 512u) == 0) {
++			((uint8_t *)(uu.dma + UGG_BUF_TX))[len++] = 0;
++		}
++		uu.tx_busy = true;
++		uu.tx_frames++;
++		uu_prime(1, true, UGG_DTD_EP1_IN, UGG_BUF_TX, (uint32_t)len);
++	}
++}
++
++static errno_t
++uu_if_output(ifnet_t ifp, mbuf_t m)
++{
++	lck_mtx_lock(uu.lock);
++	if (uu.txq_count == UGG_TXQ || !uu.configured) {
++		lck_mtx_unlock(uu.lock);
++		mbuf_freem(m);
++		ifnet_stat_increment_out(ifp, 0, 0, 1);
++		return 0;
++	}
++	ifnet_stat_increment_out(ifp, 1, mbuf_pkthdr_len(m), 0);
++	uu.txq[(uu.txq_head + uu.txq_count) % UGG_TXQ] = m;
++	uu.txq_count++;
++	uu_tx_kick_locked();
++	lck_mtx_unlock(uu.lock);
++	return 0;
++}
++
++static errno_t
++uu_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data __unused)
++{
++	switch (cmd) {
++	case SIOCSIFADDR:
++	case SIOCAIFADDR:
++		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		return 0;
++	case SIOCSIFFLAGS:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static void
++uu_if_detach(ifnet_t ifp __unused)
++{
++}
++
++static void
++uu_if_create(void)
++{
++	struct ifnet_init_eparams init;
++	static lck_grp_t *grp;
++
++	grp = lck_grp_alloc_init("ugg_usb", LCK_GRP_ATTR_NULL);
++	uu.lock = lck_mtx_alloc_init(grp, LCK_ATTR_NULL);
++
++	bzero(&init, sizeof(init));
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY;
++	init.uniqueid = "ugg-chipidea-ecm";
++	init.uniqueid_len = sizeof("ugg-chipidea-ecm") - 1;
++	init.name = "ue";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.type = IFT_ETHER;
++	init.output = uu_if_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = uu_if_ioctl;
++	init.detach = uu_if_detach;
++	init.broadcast_addr = etherbroadcastaddr;
++	init.broadcast_len = ETHER_ADDR_LEN;
++
++	if (ifnet_allocate_extended(&init, &uu.ifp) != 0) {
++		printf("UGG USB: ifnet_allocate failed\n");
++		uu.ifp = NULL;
++		return;
++	}
++	ifnet_set_addrlen(uu.ifp, ETHER_ADDR_LEN);
++	ifnet_set_hdrlen(uu.ifp, sizeof(struct ether_header));
++	ifnet_set_mtu(uu.ifp, ETHERMTU);
++	ifnet_set_baudrate(uu.ifp, 480000000);
++	ifnet_set_flags(uu.ifp, IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	if (ifnet_attach(uu.ifp, NULL) != 0) {
++		printf("UGG USB: ifnet_attach failed\n");
++		uu.ifp = NULL;
++		return;
++	}
++	ifnet_set_lladdr(uu.ifp, uu_phone_mac, ETHER_ADDR_LEN);
++
++	ifnet_set_flags(uu.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++}
++
++static bool
++uu_if_try_ipv4(void)
++{
++	if (uu.ifp == NULL || uu.ip_configured) {
++		return uu.ip_configured;
++	}
++	const char *step = "plumb";
++	errno_t err = proto_plumb(PF_INET, uu.ifp);
++	socket_t so = NULL;
++	if (err == 0) {
++		step = "socket";
++		err = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
++	}
++	if (err == 0) {
++		step = "ioctl";
++		struct ifaliasreq ifra;
++		bzero(&ifra, sizeof(ifra));
++		snprintf(ifra.ifra_name, sizeof(ifra.ifra_name), "ue0");
++		struct sockaddr_in *a = (struct sockaddr_in *)&ifra.ifra_addr;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xc0a80702);         /* 192.168.7.2 */
++		a = (struct sockaddr_in *)&ifra.ifra_mask;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xffffff00);
++		a = (struct sockaddr_in *)&ifra.ifra_broadaddr;
++		a->sin_len = sizeof(*a);
++		a->sin_family = AF_INET;
++		a->sin_addr.s_addr = htonl(0xc0a807ff);
++		err = sock_ioctl(so, SIOCAIFADDR, &ifra);
++		sock_close(so);
++	}
++	if (err == 0) {
++		uu.ip_configured = true;
++		ifnet_set_flags(uu.ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
++		printf("UGG USB: ue0 192.168.7.2/24 up (err 0)\n");
++		return true;
++	}
++	static unsigned ipv4_warned;
++	if (++ipv4_warned <= 3) {
++		printf("UGG USB: ue0 IPv4 pending (%s err %d)\n", step, err);
++	}
++	return false;
++}
++
++static bool
++uu_ulpi_wait(uint32_t mask)
++{
++	for (unsigned i = 0; i < 2000; i++) {
++		if ((reg_rd(uu.ci, CI_ULPI_VIEWPORT) & mask) == 0) {
++			return true;
++		}
++		__builtin_arm_yield();
++	}
++	return false;
++}
++
++static bool
++uu_ulpi_rd(uint8_t reg, uint8_t *out)
++{
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_WAKEUP);
++	if (!uu_ulpi_wait(ULPI_WAKEUP)) {
++		return false;
++	}
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_RUN | ((uint32_t)reg << 16));
++	if (!uu_ulpi_wait(ULPI_RUN)) {
++		return false;
++	}
++	*out = (uint8_t)((reg_rd(uu.ci, CI_ULPI_VIEWPORT) >> 8) & 0xffu);
++	return true;
++}
++
++static bool
++uu_ulpi_wr(uint8_t reg, uint8_t val)
++{
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_WAKEUP);
++	if (!uu_ulpi_wait(ULPI_WAKEUP)) {
++		return false;
++	}
++	reg_wr(uu.ci, CI_ULPI_VIEWPORT, ULPI_RUN | ULPI_WRITE | ((uint32_t)reg << 16) | val);
++	return uu_ulpi_wait(ULPI_RUN);
++}
++
++static void
++uu_handle_bus_reset(void)
++{
++	reg_wr(uu.ci, CI_DEVICEADDR, 0);
++	reg_wr(uu.ci, CI_ENDPTSETUPSTAT, reg_rd(uu.ci, CI_ENDPTSETUPSTAT));
++	reg_wr(uu.ci, CI_ENDPTCOMPLETE, reg_rd(uu.ci, CI_ENDPTCOMPLETE));
++	while (reg_rd(uu.ci, CI_ENDPTPRIME)) {
++		__builtin_arm_yield();
++	}
++	reg_wr(uu.ci, CI_ENDPTFLUSH, 0xffffffffu);
++	for (unsigned i = 0; i < 10000 && reg_rd(uu.ci, CI_ENDPTFLUSH); i++) {
++		__builtin_arm_yield();
++	}
++	lck_mtx_lock(uu.lock);
++	uu.configured = false;
++	uu.tx_busy = false;
++	uu.rx_armed = false;
++	lck_mtx_unlock(uu.lock);
++	/* Wait for host port reset (PORTSC.PR bit 8) to finish before clearing URI */
++	for (unsigned i = 0; i < 60 && (reg_rd(uu.ci, CI_PORTSC) & (1u << 8)); i++) {
++		uu_sleep_ms(1);
++	}
++	reg_wr(uu.ci, CI_USBSTS, USBSTS_URI | USBSTS_PCI | USBSTS_SLI);
++	uu.resets++;
++	if (uu.resets <= 16) {
++		printf("UGG USB: bus reset #%llu done (PORTSC 0x%08x)\n",
++		    uu.resets, reg_rd(uu.ci, CI_PORTSC));
++	}
++}
++
++static void
++uu_poll_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t ticks = 0;
++	for (;;) {
++		uint32_t sts = reg_rd(uu.ci, CI_USBSTS);
++		if (sts & USBSTS_URI) {
++			reg_wr(uu.ci, CI_USBSTS, USBSTS_URI | USBSTS_SLI);
++			uu_handle_bus_reset();
++		}
++		if (sts & (USBSTS_UI | USBSTS_UEI | USBSTS_PCI)) {
++			reg_wr(uu.ci, CI_USBSTS, sts & (USBSTS_UI | USBSTS_UEI | USBSTS_PCI));
++		}
++		if (reg_rd(uu.ci, CI_ENDPTSETUPSTAT) & 1u) {
++			uu_handle_setup();
++		}
++		uint32_t comp = reg_rd(uu.ci, CI_ENDPTCOMPLETE);
++		if (comp) {
++			reg_wr(uu.ci, CI_ENDPTCOMPLETE, comp);
++			if (comp & EP_BIT_OUT(1)) {
++				uu_rx_done();
++			}
++			if (comp & EP_BIT_IN(1)) {
++				lck_mtx_lock(uu.lock);
++				uu.tx_busy = false;
++				uu_tx_kick_locked();
++				lck_mtx_unlock(uu.lock);
++			}
++		}
++		++ticks;
++		if (!uu.ip_configured && (ticks % 1000u) == 0 && ticks <= 30000u) {
++			(void)uu_if_try_ipv4();
++		}
++		if ((ticks % 30000u) == 0) {
++			printf("UGG USB: ue0 rx %llu tx %llu setups %llu resets %llu PORTSC 0x%08x OTGSC 0x%08x USBCMD 0x%08x\n",
++			    uu.rx_frames, uu.tx_frames, uu.setups, uu.resets,
++			    reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_OTGSC), reg_rd(uu.ci, CI_USBCMD));
++		}
++		uu_sleep_ms(1);
++	}
++}
++
++static void
++uu_worker_init(void *arg __unused, wait_result_t wr __unused)
++{
++	uu.gcc = ml_io_map(UGG_GCC_USB_PA, UGG_GCC_USB_SIZE);
++	if (uu.gcc == 0) {
++		printf("UGG USB: GCC map failed\n");
++		return;
++	}
++
++	uint32_t bcr = reg_rd(uu.gcc, GCC_USB_HS_BCR);
++	uint32_t sys_cbcr = reg_rd(uu.gcc, GCC_USB_HS_SYSTEM_CBCR);
++	uint32_t ahb_cbcr = reg_rd(uu.gcc, GCC_USB_HS_AHB_CBCR);
++	uint32_t cmd_rcgr = reg_rd(uu.gcc, GCC_USB_HS_CMD_RCGR);
++	uint32_t cfg_rcgr = reg_rd(uu.gcc, GCC_USB_HS_CFG_RCGR);
++	printf("UGG USB: GCC BCR=0x%08x SYS_CBCR=0x%08x AHB_CBCR=0x%08x CMD_RCGR=0x%08x CFG_RCGR=0x%08x\n",
++	    bcr, sys_cbcr, ahb_cbcr, cmd_rcgr, cfg_rcgr);
++
++	if ((sys_cbcr & GCC_CBCR_CLK_OFF) || (ahb_cbcr & GCC_CBCR_CLK_OFF)) {
++		if (uu.mode == 1) {
++			printf("UGG USB: mode=1 clocks gated; skipping ChipIdea MMIO\n");
++			return;
++		}
++		/* Enable branch clocks if LK gated them before jumping */
++		reg_wr(uu.gcc, GCC_USB_HS_AHB_CBCR, ahb_cbcr | GCC_CBCR_CLK_ENABLE);
++		reg_wr(uu.gcc, GCC_USB_HS_SYSTEM_CBCR, sys_cbcr | GCC_CBCR_CLK_ENABLE);
++		uu_sleep_ms(2);
++		sys_cbcr = reg_rd(uu.gcc, GCC_USB_HS_SYSTEM_CBCR);
++		ahb_cbcr = reg_rd(uu.gcc, GCC_USB_HS_AHB_CBCR);
++		printf("UGG USB: after enable SYS_CBCR=0x%08x AHB_CBCR=0x%08x\n",
++		    sys_cbcr, ahb_cbcr);
++		if ((sys_cbcr & GCC_CBCR_CLK_OFF) || (ahb_cbcr & GCC_CBCR_CLK_OFF)) {
++			printf("UGG USB: clocks stayed off; aborting\n");
++			return;
++		}
++	}
++
++	uu.ci = ml_io_map(UGG_CI_PA, UGG_CI_SIZE);
++	if (uu.ci == 0) {
++		printf("UGG USB: ChipIdea map failed\n");
++		return;
++	}
++
++	printf("UGG USB: CI ID=0x%08x USBCMD=0x%08x USBSTS=0x%08x PORTSC=0x%08x USBMODE=0x%08x LIST=0x%08x\n",
++	    reg_rd(uu.ci, CI_ID), reg_rd(uu.ci, CI_USBCMD), reg_rd(uu.ci, CI_USBSTS),
++	    reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_USBMODE), reg_rd(uu.ci, CI_ENDPTLISTADDR));
++	printf("UGG USB: PHY GEN2=0x%08x OTGSC=0x%08x HS_PHY_CTRL=0x%08x\n",
++	    reg_rd(uu.ci, CI_GENCONFIG_2), reg_rd(uu.ci, CI_OTGSC), reg_rd(uu.ci, CI_HS_PHY_CTRL));
++	if (uu.mode == 1) {
++		printf("UGG USB: mode=1 read-only probe complete\n");
++		return;
++	}
++
++	if (kmem_alloc_contig(kernel_map, &uu.dma, UGG_DMA_SIZE, 0x7ffu, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("UGG USB: DMA allocation failed\n");
++		return;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)uu.dma);
++	uu.dma_pa = ptoa_64(pn);
++	if (uu.dma_pa == 0 || (uu.dma_pa + UGG_DMA_SIZE) > 0x100000000ull || (uu.dma_pa & 0x7ffu) != 0) {
++		printf("UGG USB: unusable 32-bit DMA pa 0x%llx\n", (unsigned long long)uu.dma_pa);
++		return;
++	}
++	printf("UGG USB: DMA pa=0x%llx (size 0x%x)\n", (unsigned long long)uu.dma_pa, UGG_DMA_SIZE);
++
++	uu_if_create();
++
++	/* Stop, soft-reset controller (leaves HS PHY / ULPI intact), enter Device mode */
++	reg_wr(uu.ci, CI_USBCMD, reg_rd(uu.ci, CI_USBCMD) & ~USBCMD_RS);
++	uu_sleep_ms(10);
++	reg_wr(uu.ci, CI_USBCMD, USBCMD_RST);
++	for (unsigned i = 0; i < 100 && (reg_rd(uu.ci, CI_USBCMD) & USBCMD_RST); i++) {
++		uu_sleep_ms(1);
++	}
++	if (reg_rd(uu.ci, CI_USBCMD) & USBCMD_RST) {
++		printf("UGG USB: ChipIdea reset timed out\n");
++		return;
++	}
++
++	reg_wr(uu.ci, CI_USBMODE, USBMODE_CM_DEVICE | USBMODE_SLOM | USBMODE_SDIS);
++	reg_wr(uu.ci, CI_USBINTR, 0);
++	reg_wr(uu.ci, CI_USBSTS, 0xffffffffu);
++
++	/* Initialize EP0 OUT and IN queue heads (64-byte max packet, IOS=1 on EP0 OUT) */
++	struct ci_dqh *qh0_out = uu_dqh(0, false);
++	struct ci_dqh *qh0_in = uu_dqh(0, true);
++	qh0_out->cap = (64u << 16) | (1u << 15) | (1u << 29);
++	qh0_out->next_dtd = DTD_TERMINATE;
++	qh0_in->cap = (64u << 16) | (1u << 29);
++	qh0_in->next_dtd = DTD_TERMINATE;
++	uu_sync(UGG_DQH_OFF, 16u * sizeof(struct ci_dqh));
++
++	/* Qualcomm MSM8940 ChipIdea: enable software VBUS/Session-Valid override
++	 * (LK/fastboot clears these on disconnect before booting kernel). */
++	reg_wr(uu.ci, CI_GENCONFIG_2, reg_rd(uu.ci, CI_GENCONFIG_2) | GEN2_SESS_VLD_CTRL_EN);
++	uint8_t ulpi_fc = 0, ulpi_otg = 0;
++	bool ulpi_ok = uu_ulpi_rd(0x04u, &ulpi_fc);
++	if (ulpi_ok) {
++		(void)uu_ulpi_rd(0x0au, &ulpi_otg);
++		/* Clear host DP/DM pulldowns only; let ChipIdea HW drive ULPI FUNC_CTRL chirp/HS */
++		if (ulpi_otg & 0x06u) {
++			(void)uu_ulpi_wr(0x0au, (uint8_t)(ulpi_otg & ~0x06u));
++		}
++	}
++	reg_wr(uu.ci, CI_ENDPTLISTADDR, (uint32_t)uu.dma_pa);
++	reg_wr(uu.ci, CI_USBCMD, USBCMD_RS | USBCMD_SESS_VLD_CTRL);
++	printf("UGG USB: ChipIdea device running (USBMODE=0x%08x PORTSC=0x%08x USBCMD=0x%08x GEN2=0x%08x OTGSC=0x%08x ULPI=%u fc=0x%02x otg=0x%02x)\n",
++	    reg_rd(uu.ci, CI_USBMODE), reg_rd(uu.ci, CI_PORTSC), reg_rd(uu.ci, CI_USBCMD),
++	    reg_rd(uu.ci, CI_GENCONFIG_2), reg_rd(uu.ci, CI_OTGSC),
++	    ulpi_ok ? 1u : 0u, (unsigned)ulpi_fc, (unsigned)ulpi_otg);
++
++	uu_poll_thread(NULL, 0);
++}
++
++void
++ugg_usb_start(void)
++{
++	if (uu.started) {
++		return;
++	}
++	uu.started = true;
++	int mode = 0;
++	(void)PE_parse_boot_argn("uggusb", &mode, sizeof(mode));
++	if (mode != 1 && mode != 2) {
++		return;
++	}
++	uu.mode = mode;
++	thread_t th = THREAD_NULL;
++	if (kernel_thread_start(uu_worker_init, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++		printf("UGG USB: worker started (mode=%d)\n", mode);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_SANTONI */

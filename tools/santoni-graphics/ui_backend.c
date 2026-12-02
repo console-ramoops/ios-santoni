@@ -41,6 +41,22 @@ static bool restore(void *opaque,uint32_t saved,bool read)
     else glBindTexture(GL_TEXTURE_2D,saved);
     return glGetError()==GL_NO_ERROR;
 }
+static bool backend_evict(void *opaque,uint32_t texture)
+{
+    struct sgfx_ui_mesa *m=opaque;GLint saved_tex=0,saved_pbo=0;
+    if(!m || !texture)return false;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D,&saved_tex);
+    if(sgfx_gles_api(m->gl.gles)>=3) {
+        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING,&saved_pbo);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+    }
+    glBindTexture(GL_TEXTURE_2D,texture);
+    glTexImage2D(GL_TEXTURE_2D,0,sgfx_gles_api(m->gl.gles)>=3?GL_RGBA8:GL_RGBA,
+        1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+    glBindTexture(GL_TEXTURE_2D,(GLuint)saved_tex);
+    if(sgfx_gles_api(m->gl.gles)>=3)glBindBuffer(GL_PIXEL_UNPACK_BUFFER,(GLuint)saved_pbo);
+    return glGetError()==GL_NO_ERROR;
+}
 bool sgfx_ui_mesa_create(unsigned api,struct sgfx_ui_backend *out)
 {
     if(!out)return false;
@@ -49,7 +65,7 @@ bool sgfx_ui_mesa_create(unsigned api,struct sgfx_ui_backend *out)
     if(!m->gl.gles) {free(m);return false;}
     struct sgfx_ui_transfer_ops transfer={0};
     if(!sgfx_ui_gl_ops(&m->gl,&transfer)) {sgfx_gles_destroy(m->gl.gles);free(m);return false;}
-    *out=(struct sgfx_ui_backend){m,current,destroy,backend_select,restore,transfer};return true;
+    *out=(struct sgfx_ui_backend){m,current,destroy,backend_select,restore,transfer,backend_evict};return true;
 }
 struct sgfx_ui_mesa_group *sgfx_ui_mesa_group_create(unsigned api)
 {
@@ -84,5 +100,5 @@ bool sgfx_ui_mesa_create_in_group(unsigned api,struct sgfx_ui_mesa_group *g,stru
     if(!m->gl.gles) {sgfx_ui_mesa_group_release(g);free(m);return false;}
     struct sgfx_ui_transfer_ops transfer={0};
     if(!sgfx_ui_gl_ops(&m->gl,&transfer)) {destroy(m);return false;}
-    *out=(struct sgfx_ui_backend){m,current,destroy,backend_select,restore,transfer};return true;
+    *out=(struct sgfx_ui_backend){m,current,destroy,backend_select,restore,transfer,backend_evict};return true;
 }

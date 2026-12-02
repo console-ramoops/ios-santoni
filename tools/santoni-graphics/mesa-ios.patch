@@ -1,11 +1,11 @@
 diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
-index 1f99f36..1c5e7c2 100644
+index 1f99f36..ad6f547 100644
 --- a/src/freedreno/drm/freedreno_bo.c
 +++ b/src/freedreno/drm/freedreno_bo.c
 @@ -12,6 +12,13 @@
  #include "freedreno_drm_perfetto.h"
  #include "freedreno_priv.h"
-
+ 
 +#ifdef SANTONI_GFX_MESA
 +#include "santoni_drm.h"
 +#undef os_mmap
@@ -15,7 +15,144 @@ index 1f99f36..1c5e7c2 100644
 +
  simple_mtx_t table_lock = SIMPLE_MTX_INITIALIZER;
  simple_mtx_t fence_lock = SIMPLE_MTX_INITIALIZER;
-
+ 
+@@ -142,6 +149,16 @@ bo_new(struct fd_device *dev, uint32_t size, uint32_t flags,
+       return bo;
+ 
+    bo = dev->funcs->bo_new(dev, size, flags);
++#ifdef SANTONI_GFX_MESA
++   if (!bo) {
++      /* Bounded 24 MiB wide pool cannot reclaim cached idle BOs while Mesa owns them. */
++      static int pressure_retries;
++      fd_device_purge(dev);
++      bo = dev->funcs->bo_new(dev, size, flags);
++      if (p_atomic_inc_return(&pressure_retries) <= 8)
++         mesa_logi("UGG BO: pressure retry size=%u recovered=%d", size, bo != NULL);
++   }
++#endif
+    if (!bo)
+       return NULL;
+ 
+diff --git a/src/freedreno/drm/freedreno_bo_cache.c b/src/freedreno/drm/freedreno_bo_cache.c
+index a656267..b5f2ca5 100644
+--- a/src/freedreno/drm/freedreno_bo_cache.c
++++ b/src/freedreno/drm/freedreno_bo_cache.c
+@@ -19,8 +19,10 @@
+    } while (0)
+ 
+ static void
+-bo_remove_from_bucket(struct fd_bo_bucket *bucket, struct fd_bo *bo)
++bo_remove_from_bucket(struct fd_bo_cache *cache, struct fd_bo_bucket *bucket,
++                      struct fd_bo *bo)
+ {
++   cache->cached_bytes -= bo->size;
+    list_delinit(&bo->node);
+    bucket->count--;
+ }
+@@ -95,6 +97,9 @@ fd_bo_cache_init(struct fd_bo_cache *cache, int coarse, const char *name)
+    unsigned long size, cache_max_size = 64 * 1024 * 1024;
+ 
+    cache->name = name;
++   cache->cached_bytes = 0;
++   /* Tuned for Santoni/ugg 24 MiB wide GPU BO pool (ported from ios-sweet_k6a). */
++   cache->cache_limit = (coarse ? 2u : 6u) * 1024u * 1024u;
+    simple_mtx_init(&cache->lock, mtx_plain);
+ 
+    /* OK, so power of two buckets was too wasteful of memory.
+@@ -127,14 +132,16 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+ {
+    int i, cnt = 0;
+ 
+-   if (cache->time == time)
+-      return;
+-
+    struct list_head freelist;
+ 
+    list_inithead(&freelist);
+ 
+    simple_mtx_lock(&cache->lock);
++   if (time && cache->time == time) {
++      simple_mtx_unlock(&cache->lock);
++      return;
++   }
++   cache->time = time;
+    for (i = 0; i < cache->num_buckets; i++) {
+       struct fd_bo_bucket *bucket = &cache->cache_bucket[i];
+       struct fd_bo *bo;
+@@ -152,7 +159,7 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+          }
+ 
+          VG_BO_OBTAIN(bo);
+-         bo_remove_from_bucket(bucket, bo);
++         bo_remove_from_bucket(cache, bucket, bo);
+          bucket->expired++;
+          list_addtail(&bo->node, &freelist);
+          fd_alloc_log(bo, FD_ALLOC_CACHE, FD_ALLOC_NONE);
+@@ -168,8 +175,6 @@ fd_bo_cache_cleanup(struct fd_bo_cache *cache, time_t time)
+       BO_CACHE_LOG(cache, "cache cleaned %u BOs", cnt);
+       dump_cache_stats(cache);
+    }
+-
+-   cache->time = time;
+ }
+ 
+ static struct fd_bo_bucket *
+@@ -191,7 +196,8 @@ get_bucket(struct fd_bo_cache *cache, uint32_t size)
+ }
+ 
+ static struct fd_bo *
+-find_in_bucket(struct fd_bo_bucket *bucket, uint32_t flags)
++find_in_bucket(struct fd_bo_cache *cache, struct fd_bo_bucket *bucket,
++               uint32_t flags)
+ {
+    struct fd_bo *bo = NULL;
+ 
+@@ -208,7 +214,7 @@ find_in_bucket(struct fd_bo_bucket *bucket, uint32_t flags)
+       }
+       if (entry->alloc_flags == flags) {
+          bo = entry;
+-         bo_remove_from_bucket(bucket, bo);
++         bo_remove_from_bucket(cache, bucket, bo);
+          break;
+       }
+    }
+@@ -235,7 +241,7 @@ retry:
+    if (bucket) {
+       *size = bucket->size;
+       simple_mtx_lock(&cache->lock);
+-      bo = find_in_bucket(bucket, flags);
++      bo = find_in_bucket(cache, bucket, flags);
+       simple_mtx_unlock(&cache->lock);
+       if (bo) {
+          VG_BO_OBTAIN(bo);
+@@ -280,9 +286,14 @@ fd_bo_cache_free(struct fd_bo_cache *cache, struct fd_bo *bo)
+       clock_gettime(CLOCK_MONOTONIC, &time);
+ 
+       bo->free_time = time.tv_sec;
++      simple_mtx_lock(&cache->lock);
++      if (bo->size > cache->cache_limit - cache->cached_bytes) {
++         simple_mtx_unlock(&cache->lock);
++         return -1;
++      }
+       VG_BO_RELEASE(bo);
+ 
+-      simple_mtx_lock(&cache->lock);
++      cache->cached_bytes += bo->size;
+       list_addtail(&bo->node, &bucket->list);
+       bucket->count++;
+       simple_mtx_unlock(&cache->lock);
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index 4354f3c..b65c21c 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -113,6 +113,7 @@ struct fd_bo_cache {
+    simple_mtx_t lock;
+    struct fd_bo_bucket cache_bucket[14 * 4];
+    int num_buckets;
++   uint32_t cached_bytes, cache_limit;
+    time_t time;
+ };
+ 
 diff --git a/src/freedreno/drm/freedreno_device.c b/src/freedreno/drm/freedreno_device.c
 index 5ce05a2..6ac08cb 100644
 --- a/src/freedreno/drm/freedreno_device.c
